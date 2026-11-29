@@ -1,32 +1,43 @@
 # Purpose Gateway: Checkout
 
-A responsive checkout page for Purpose Gateway built with plain HTML, CSS and JavaScript. There is no build step and nothing to install.
+A responsive checkout page for Purpose Gateway built with **React 18** and **Vite**.
 
 ## Run
 
-Open `index.html` in a browser, or serve the folder:
-
 ```bash
-npx serve .        # or: python -m http.server 8080
+npm install
+npm run dev        # dev server at http://localhost:5173
+npm run build      # production build in dist/
+npm run preview    # serve the production build
 ```
 
 ## Structure
 
 ```
-index.html                   Page markup, icon sprite, Step 1 / Step 2 views, success + sandbox modals
-assets/css/styles.css        Theme tokens, layout, order summary, stepper, inputs, responsive base
-assets/css/checkout.css      Payment experience: 3D bag, method tiles, 3D card, MFS flow, wallet, group, modals
-assets/js/mock-data.js       Mock rows shaped like the DB tables (snake_case, money in minor units)
-assets/js/api.js             Service layer. The only place to change when the backend is ready
-assets/js/core.js            Shared state, event bus, formatting, view transitions, logo loader, modal, confetti
-assets/js/modules/card.js    Card form + live 3D card (flip on CVV, brand detection, Luhn)
-assets/js/modules/mobile.js  Mobile banking: provider -> account -> confirm -> provider authorization -> verify
-assets/js/modules/wallet.js  Purpose Wallet: balance, coverage meter, insufficient-balance handling
-assets/js/modules/group.js   Group payment: contributors, per-person requests, live status tracking
-assets/js/modules/success.js Success popup (animated check, confetti, receipt)
-assets/js/app.js             Controller: order summary, stepper, method selection, coupon, account menu
-assets/img/mfs/              Official MFS logo files go here (see its README)
-database/                    PostgreSQL schema, seed and docs (not connected yet)
+index.html                         Vite entry: meta tags, fonts, #root
+src/main.jsx                       Mounts <App/> and imports the stylesheets
+src/App.jsx                        Page layout: sprite, background, top bar, summary, payment, footer, success modal
+src/styles/styles.css              Theme tokens, layout, order summary, stepper, inputs, responsive base
+src/styles/checkout.css            Payment experience: 3D bag, method tiles, 3D card, MFS flow, wallet, group, modals
+src/api/mockData.js                Mock rows shaped like the DB tables (snake_case, money in minor units)
+src/api/api.js                     Service layer. The only place to change when the backend is ready
+src/context/CheckoutContext.jsx    Checkout state + actions: order, wallet, providers, method, step, group lock, restart
+src/context/ToastContext.jsx       Toast notifications
+src/hooks/                         useModal (open/close, focus trap, Escape), useAnimatedNumber, useEnterClass (view slide-in),
+                                   useReplay (replay a CSS animation class), useLatest
+src/lib/                           Formatting, constants, motion helpers, provider logo loader, confetti
+src/components/common/             Icon sprite, PayButton, Field, View, Modal, LogoTile, TrustList, BrandMark
+src/components/layout/             Background, Topbar + AccountMenu, Footer
+src/components/summary/            OrderSummary, SummaryHero + Bag3D, OrderItems, CouponForm
+src/components/payment/            PaymentSection, Stepper, MethodsView (step 1), DetailsView (step 2)
+  card/                            CardPanel + Card3D (flip on CVV, brand detection, Luhn)
+  mobile/                          MobilePanel: provider -> account -> confirm -> provider authorization -> verify
+  wallet/                          WalletPanel: balance, coverage meter, insufficient-balance handling
+  group/                           GroupPanel, ContributorRow, ProviderPicker, GroupTracker (live status)
+src/components/success/            SuccessModal (animated check, confetti, receipt)
+public/assets/img/mfs/             Official MFS logo files (see its README)
+database/                          PostgreSQL schema, seed and docs (not connected yet)
+legacy/                            The original plain HTML/JS version, kept for reference
 ```
 
 ## Checkout flow
@@ -41,10 +52,10 @@ database/                    PostgreSQL schema, seed and docs (not connected yet
 
 ## Sandbox vs live
 
-`api.js` has `USE_MOCK = true`. In this mode a **Sandbox** banner is shown, the provider page is a clearly labelled simulated approve/decline screen, and group contributors accept and pay on a timer. Set `USE_MOCK = false` to call the real endpoints listed in `api.js`. Successful payments are never simulated in live mode.
+`src/api/api.js` has `USE_MOCK = true`. In this mode a **Sandbox** banner is shown, the provider page is a clearly labelled simulated approve/decline screen, and group contributors accept and pay on a timer. Set `USE_MOCK = false` to call the real endpoints listed in `api.js`. Successful payments are never simulated in live mode.
 
 To demo the wallet's insufficient-balance state: the mock balance is ৳92,000 against a ৳95,000 order. Apply `PURPOSE10` and the wallet covers it.
 
 ## Database
 
-See [database/README.md](database/README.md). The frontend talks only to `assets/js/api.js`. Every function there returns the same shapes the DB/API will return, so connecting the backend means setting `USE_MOCK = false`.
+See [database/README.md](database/README.md). The frontend talks only to `src/api/api.js`. Every function there returns the same shapes the DB/API will return, so connecting the backend means setting `USE_MOCK = false`.

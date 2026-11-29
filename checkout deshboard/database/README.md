@@ -1,7 +1,7 @@
 # Purpose Gateway: Database Architecture
 
 > **Status:** Design is complete but **not connected**. The frontend still runs on
-> `assets/js/mock-data.js` through `assets/js/api.js`. This folder holds what you need
+> `src/api/mockData.js` through `src/api/api.js`. This folder holds what you need
 > to set up the database later.
 
 | File | Purpose |
@@ -171,7 +171,7 @@ Each member's payment is a normal row in `payments` with `group_member_id` set. 
 
 ## 5. Planned API endpoints
 
-Each endpoint is already stubbed in [`assets/js/api.js`](../assets/js/api.js). To go live, set `USE_MOCK = false`.
+Each endpoint is already stubbed in [`src/api/api.js`](../src/api/api.js). To go live, set `USE_MOCK = false`.
 
 | Method | Endpoint | Tables touched |
 |---|---|---|
@@ -219,6 +219,6 @@ psql -d purpose_gateway -f database/seed.sql
 
 Then:
 1. Build the backend (Node/Express, Laravel, Django, or similar) that implements the endpoints in §5. With an ORM (Prisma, TypeORM, Eloquent), introspect this schema to generate models.
-2. In `assets/js/api.js`, set `USE_MOCK = false` and point `BASE_URL` at the backend.
+2. In `src/api/api.js`, set `USE_MOCK = false` and point `BASE_URL` at the backend.
 3. Replace the mock card token in `app.js` → `buildPayload()` with the processor's tokenization SDK call.
 4. Add a cron/worker to expire `checkout_sessions` and `group_payments`, retry `merchant_webhook_deliveries`, and send group-member reminders.

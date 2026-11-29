@@ -16,7 +16,7 @@ Put each provider's **official** logo in this folder, named by its provider `cod
 | `firstcash.png` | FirstCash | First Security Islami Bank PLC |
 | `cellfin.png` | CellFin | Islami Bank Bangladesh PLC |
 
-- **Formats:** the current files are transparent PNGs, referenced explicitly by `logo_url` in `assets/js/mock-data.js` (live: the `mfs_providers.logo_url` column). To use an `.svg` instead, drop it here and change the extension in `logo_url`. If `logo_url` has no extension, the page tries `.svg`, then `.png`, then `.webp`.
+- **Formats:** the current files are transparent PNGs, referenced explicitly by `logo_url` in `src/api/mockData.js` (live: the `mfs_providers.logo_url` column). To use an `.svg` instead, drop it here and change the extension in `logo_url`. If `logo_url` has no extension, the page tries `.svg`, then `.png`, then `.webp`.
 - **Proportions:** don't crop, stretch or recolour the files. The page fits each logo inside its tile (`object-fit: contain`), so any aspect ratio displays correctly.
 - **Fallback:** if a file is missing, the tile shows a neutral grey initials badge. That badge is a placeholder, not a logo.
 
