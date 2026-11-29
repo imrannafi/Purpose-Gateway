@@ -1,7 +1,7 @@
 # Database Architecture — Purpose Gateway Developer Portal
 
-> **Status:** designed and validated, **not connected**. The UI currently reads mock data through
-> `assets/js/api.js`. This folder holds everything needed to stand up the database in the next phase.
+> **Status:** designed and validated, **not connected**. The UI currently reads seed data (persisted to localStorage) through
+> `src/api/client.js`. This folder holds everything needed to stand up the database in the next phase.
 
 | File | Purpose |
 |------|---------|
@@ -162,7 +162,7 @@ erDiagram
 
 ## UI → data mapping
 
-| UI element | API function (`assets/js/api.js`) | Suggested endpoint | Tables / objects |
+| UI element | API function (`src/api/client.js`) | Suggested endpoint | Tables / objects |
 |---|---|---|---|
 | Sidebar profile, top avatar | `getCurrentUser` | `GET /me` | `users`, `organization_members`, `organizations` |
 | Sandbox Mode toggle | `getPreferences` / `updatePreferences` | `GET/PATCH /me/preferences` | `user_preferences` |
@@ -175,8 +175,17 @@ erDiagram
 | Code panel | `getCodeSamples` | `GET /code-samples?endpoint=` | `code_samples`, `api_endpoints` |
 | Try in Sandbox | `runSandboxRequest` | `POST /sandbox/requests` | `payments` (test), `api_request_logs` (`is_sandbox_console = true`) |
 | Live Status, Uptime | `getServiceStatus` | `GET /status` | `services`, `service_uptime_daily`, `v_platform_uptime_30d` |
+| Notification click | `markNotificationRead` | `POST /notifications/{id}/read` | `notifications` |
+| API Documentation | `listDocs`, `getDoc` | `GET /docs`, `GET /docs/{slug}` | `doc_categories`, `doc_articles`, `api_endpoints` |
+| API Keys → View All | `getApiKeys`, `rollApiKey` | `POST /api-keys/{id}/roll` | `api_keys`, `audit_logs` |
+| Webhooks | `getWebhooks`, `createWebhook`, `deleteWebhook`, `rotateWebhookSecret`, `sendTestWebhook` | `GET/POST /webhook-endpoints`, `DELETE /webhook-endpoints/{id}`, `POST …/rotate-secret`, `POST …/test` | `webhook_endpoints`, `webhook_deliveries`, `events` |
+| SDK & Libraries | `getSdkLibraries` | `GET /sdks` | `sdk_libraries` |
+| Watch Tutorial | `getTutorial` | `GET /tutorials/featured` | `tutorials` |
+| Support Center | `getSupportTickets`, `createSupportTicket`, `replySupportTicket`, `closeSupportTicket` | `GET/POST /support/tickets`, `POST …/{id}/messages`, `POST …/{id}/close` | `support_tickets`, `support_ticket_messages` |
+| Account | `updateCurrentUser` | `PATCH /me` | `users` |
+| Sign out / in | `getSession`, `signOut`, `signIn` | `GET/POST/DELETE /session` | `user_sessions` |
 
-To connect: implement these endpoints on the backend, then set `USE_MOCK = false` and `API_BASE` in `assets/js/api.js`. The mock objects already use the same field names as the columns.
+To connect: implement these endpoints on the backend, then set `USE_MOCK = false` and `API_BASE` in `src/api/client.js`. The mock objects already use the same field names as the columns.
 
 ## Background jobs needed (later phase)
 1. **Usage roll-up**: aggregate `api_request_logs` into `api_usage_daily` (hourly upsert).
