@@ -3,7 +3,7 @@
 --  Database schema (PostgreSQL 14+)
 --
 --  STATUS: Architecture only. NOT connected to the frontend yet.
---          The UI runs on assets/js/mock-data.js through assets/js/api.js.
+--          The UI runs on src/services/mockData.js through src/services/api.js.
 --
 --  Conventions (same as the Checkout project)
 --   • Primary keys : UUID (gen_random_uuid()). Lookup tables use SMALLINT.

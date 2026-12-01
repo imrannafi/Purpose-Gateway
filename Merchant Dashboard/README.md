@@ -1,28 +1,45 @@
 # Purpose Gateway: Merchant Dashboard
 
-A responsive merchant dashboard for Purpose Gateway, built with plain HTML, CSS and JavaScript. There is no build step and nothing to install.
+A responsive merchant dashboard for Purpose Gateway, built with **React 19** and **Vite**.
 
 ## Run
 
-Open `index.html` in a browser, or serve the folder:
-
 ```bash
-npx serve .        # or: python -m http.server 8080
+npm install
+npm run dev        # development server with hot reload
+npm run build      # production build in dist/
+npm run preview    # serve the production build locally
 ```
+
+The build uses relative URLs (`base: "./"`), so you can host `dist/` from any folder or static file server.
 
 ## Structure
 
 ```
-index.html              Markup, inline SVG icon sprite, modals
-assets/css/styles.css   All styles and responsive breakpoints
-assets/js/mock-data.js  Mock rows shaped like the DB tables (snake_case, money in poisha)
-assets/js/api.js        Service layer. The only file to change when the backend is ready
-assets/js/charts.js     Dependency-free SVG sparkline + area chart (crosshair, tooltip, keyboard)
-assets/js/app.js        UI logic: KPIs, chart, balance, gateways, transactions, modals, routing
-database/schema.sql     PostgreSQL schema, 28 tables (not connected yet)
-database/seed.sql       Seed data that matches the design
-database/README.md      ER diagram, table reference, UI-to-DB mapping, API contract, integration plan
+index.html                      Vite entry (fonts + #root)
+public/assets/images/           Payment provider logos (served as-is)
+src/
+  main.jsx                      Mounts <App />
+  App.jsx                       Providers + app shell: sidebar, topbar, views, modal, toasts, drawer, Escape handling
+  styles/styles.css             All styles and responsive breakpoints (unchanged from the original)
+  services/mockData.js          Mock rows shaped like the DB tables (snake_case, money in poisha)
+  services/api.js               Service layer. The only file to change when the backend is ready
+  lib/                          Framework-free helpers: formatting, CSV, chart engine, reconciliation matching
+  context/                      Toasts, popovers (one open at a time), modal, hash routing, session/balance data, shared actions
+  hooks/                        useNav, useCountUp, usePolling, useDebouncedCallback, useViewLoader
+  components/ui/                Icon sprite, Icon, LogoMark, Avatar, StatusBadge, Dropdown, SegmentedFilter, SearchInput, SummaryStats
+  components/charts/            Sparkline + interactive AreaChart (crosshair, tooltip, keyboard)
+  components/layout/            Sidebar, Topbar, NotificationsPanel, floating RowMenu
+  components/modals/            Withdraw, Create link, Transaction details, Refund, Initiate refund, Two-factor
+  components/TransactionRow.jsx Shared transaction table + row (dashboard and Transactions page)
+  views/                        One component per page; views/dashboard/ holds the dashboard cards
+database/schema.sql             PostgreSQL schema, 28 tables (not connected yet)
+database/seed.sql               Seed data that matches the design
+database/README.md              ER diagram, table reference, UI-to-DB mapping, API contract, integration plan
+legacy/                         The original plain HTML/CSS/JS version, kept for reference
 ```
+
+Every page stays mounted and only the active one is shown, the same as the original, so filters, form input and imported statements are kept when you switch pages. Navigation still uses URL hashes (`#transactions`, `#settings`, …).
 
 ## Features
 
@@ -55,8 +72,8 @@ database/README.md      ER diagram, table reference, UI-to-DB mapping, API contr
 
 ## Database
 
-See [database/README.md](database/README.md). The frontend talks only to `assets/js/api.js`. Every function there already contains the real `fetch()` call and returns the same shape as the mock, so connecting the backend means setting `USE_MOCK = false`.
+See [database/README.md](database/README.md). The frontend talks only to `src/services/api.js`. Every function there already contains the real `fetch()` call and returns the same shape as the mock, so connecting the backend means setting `USE_MOCK = false`.
 
-The supplied bKash, Nagad, Rocket and Upay logo files are stored under `assets/images/payment-providers/` and used in gateway tiles, Payment Management, and transaction rows. Card and bank marks continue to use lightweight inline SVGs; provider-supplied logo URLs take precedence when available.
+The supplied bKash, Nagad, Rocket and Upay logo files are stored under `public/assets/images/payment-providers/` and used in gateway tiles, Payment Management, and transaction rows. Card and bank marks continue to use lightweight inline SVGs; provider-supplied logo URLs take precedence when available.
 
 Payment provider availability and fee rates in mock mode are demonstration values. Production provider onboarding must be completed through the authenticated backend; never collect or store provider secrets in this dashboard UI.

@@ -1,7 +1,7 @@
 # Purpose Gateway: Merchant Dashboard Database Architecture
 
 > **Status:** the design is complete but **not connected**. The dashboard still runs on
-> `assets/js/mock-data.js` through `assets/js/api.js`. This folder holds what you need
+> `src/services/mockData.js` through `src/services/api.js`. This folder holds what you need
 > to set up the database later.
 
 | File | Purpose |
@@ -175,7 +175,7 @@ A worker updates these when a transaction reaches a final status, and a nightly 
 
 ## 5. API Contract
 
-`assets/js/api.js` already calls these endpoints when `USE_MOCK = false`, and the mock returns the same shapes. All endpoints are under `/api/v1`, authenticated with an httpOnly session cookie and scoped to the user's merchant.
+`src/services/api.js` already calls these endpoints when `USE_MOCK = false`, and the mock returns the same shapes. All endpoints are under `/api/v1`, authenticated with an httpOnly session cookie and scoped to the user's merchant.
 
 | Method & path | Returns |
 |---|---|
@@ -217,7 +217,7 @@ Refund requests must be recorded as individual rows (including reason and status
 2. **Backend:** build the endpoints in §5 with any stack (Node/Nest, Laravel, Django…). Use a connection pool, parameterised queries only, and `SET LOCAL app.merchant_id` per request if you enable RLS.
 3. **Money writes** (payouts, refunds, settlement): one DB transaction that does `SELECT … FROM merchant_balances … FOR UPDATE`, then inserts the ledger row, then updates the balance and bumps `version`. Re-check the balance inside the transaction; never trust the client.
 4. **Rollups:** a worker or queue consumer updates `daily_merchant_stats` on each final transaction status, plus a nightly recompute.
-5. **Frontend:** set `USE_MOCK = false` in `assets/js/api.js` and stop loading `mock-data.js` in `index.html`. Nothing else in the UI changes.
+5. **Frontend:** set `USE_MOCK = false` in `src/services/api.js` (the mock module is then unused and can be dropped from the import). Nothing else in the UI changes.
 6. **Hardening:** CSRF protection for cookie auth, rate limits on `POST /payouts` and auth, 2FA required for owner/finance roles before payouts, `audit_logs` written for every write endpoint, and backups with point-in-time recovery.
 
 ---
