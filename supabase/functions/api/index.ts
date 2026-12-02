@@ -20,6 +20,7 @@ import { clientIp, errorResponse, HttpError, json, preflight, readJson, routePat
 import { cancelPayment, createPayment, getMerchantPayment, paymentJson, verifyWithProvider, loadTx, type TxRow } from "../_shared/payments.ts";
 import { adapterFor } from "../_shared/providers.ts";
 import { parseCreatePayment, webhookUrl } from "../_shared/validate.ts";
+import { parseRefundAmount, refundPayment } from "../_shared/refunds.ts";
 import { background, dispatchDue, dispatchForTransaction, getOrCreateSigningSecret, signPayload } from "../_shared/webhooks.ts";
 
 const PAYMENT_PATH = /^\/v1\/payments\/(PGT-\d{1,18})(\/(verify|cancel|refunds))?$/;
@@ -109,63 +110,12 @@ async function route(req: Request, path: string, ctx: ApiContext, requestId: str
   throw new HttpError(404, "not_found", `No route for ${req.method} ${path}.`);
 }
 
-/** Refunds go through the provider that took the payment (a demo adapter confirms demo payments). */
+/** Refunds go through the provider that took the payment (shared with the dashboard). */
 async function refund(req: Request, tx: TxRow, requestId: string): Promise<Response> {
   const body = await readJson(req, 4096);
-  if (!["succeeded", "partially_refunded"].includes(tx.status)) {
-    throw new HttpError(409, "payment_not_refundable", `Only succeeded payments can be refunded (status is "${tx.status}").`);
-  }
-  const provider = tx.provider_id
-    ? must(await db().from("payment_providers").select("code, supports_refund").eq("id", tx.provider_id).maybeSingle(), "load provider")
-    : null;
-  const adapter = provider ? adapterFor(provider.code) : null;
-  if (!provider || !provider.supports_refund || !adapter?.refund || !adapter.isConfigured(tx.environment)) {
-    throw new HttpError(409, "refund_unavailable", "Refunds are not available for this payment's provider yet.");
-  }
-
-  const row = must(await db().from("transactions").select("refunded_minor, provider_reference").eq("id", tx.id).single(), "load payment") as
-    { refunded_minor: number; provider_reference: string | null };
-  const remaining = tx.amount_minor - row.refunded_minor;
-  const amountMinor = body.amount === undefined || body.amount === null ? remaining : parseRefundAmount(body.amount);
-  if (amountMinor > remaining) {
-    throw new HttpError(422, "validation_error", `amount exceeds the refundable balance (${(remaining / 100).toFixed(2)} BDT).`, { field: "amount" });
-  }
-  const reasons = ["requested_by_customer", "duplicate", "fraudulent", "other"];
-  const reason = body.reason ?? "requested_by_customer";
-  if (typeof reason !== "string" || !reasons.includes(reason)) {
-    throw new HttpError(422, "validation_error", `reason must be one of: ${reasons.join(", ")}.`, { field: "reason" });
-  }
-  const note = typeof body.note === "string" ? body.note.trim().slice(0, 500) || null : null;
-
-  const result = await adapter.refund({
-    environment: tx.environment, providerReference: row.provider_reference ?? "", amountMinor, reason,
-  });
-  if (result.outcome !== "succeeded") {
-    throw new HttpError(502, "refund_failed", "The provider did not confirm the refund. No refund was recorded.");
-  }
-  const res = await db().rpc("gw_apply_refund", {
-    p_tx: tx.id, p_amount_minor: amountMinor, p_reason: reason, p_note: note,
-    p_provider_reference: result.providerReference ?? null, p_source: "api",
-  });
-  if (res.error) {
-    if (/refund_exceeds_payment|payment_not_refundable/.test(res.error.message)) {
-      throw new HttpError(409, "payment_not_refundable", "This payment was refunded in the meantime. Retrieve it to see the current balance.");
-    }
-    must(res, "record refund");
-  }
-  background(dispatchForTransaction(tx.id));
-  const updated = (await loadTx({ id: tx.id }))!;
-  return json({ success: true, refund: res.data, payment: await paymentJson(updated), request_id: requestId }, 201);
-}
-
-function parseRefundAmount(v: unknown): number {
-  if (typeof v === "string" && /^d+(.d{1,2})?$/.test(v.trim())) v = Number(v);
-  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
-    throw new HttpError(422, "validation_error", "amount must be a positive number in BDT, e.g. 500 or 499.50.", { field: "amount" });
-  }
-  const minor = Math.round(v * 100);
-  if (Math.abs(v * 100 - minor) > 1e-6) throw new HttpError(422, "validation_error", "amount can have at most 2 decimal places.", { field: "amount" });
-  return minor;
+  const amountMinor = body.amount === undefined || body.amount === null ? null : parseRefundAmount(body.amount);
+  const result = await refundPayment(tx, { amountMinor, reason: body.reason, note: body.note, source: "api" });
+  return json({ success: true, ...result, request_id: requestId }, 201);
 }
 
 async function testWebhook(req: Request, ctx: ApiContext, requestId: string): Promise<Response> {

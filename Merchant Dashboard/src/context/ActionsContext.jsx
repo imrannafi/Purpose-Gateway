@@ -7,6 +7,8 @@ import WithdrawModal from "../components/modals/WithdrawModal.jsx";
 import CreateLinkModal from "../components/modals/CreateLinkModal.jsx";
 import TransactionDetailsModal from "../components/modals/TransactionDetailsModal.jsx";
 import RefundModal from "../components/modals/RefundModal.jsx";
+import { supabase } from "../services/supabase.js";
+import { USE_MOCK } from "../services/api.js";
 
 /** App-wide actions reachable from several pages (the old `data-action` buttons and row menu). */
 const ActionsContext = createContext(null);
@@ -42,9 +44,10 @@ export function ActionsProvider({ children }) {
     openModal(`Transaction #${t.public_id}`, <TransactionDetailsModal t={t} />);
   }, [openModal]);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
     closePop();
-    toast("You've been logged out (demo).");
+    if (USE_MOCK) { toast("You've been logged out (demo)."); return; }
+    await supabase.auth.signOut(); // AuthGate shows the sign-in screen
   }, [closePop, toast]);
 
   const value = useMemo(() => ({ openWithdraw, openCreateLink, openRefund, showTransaction, logout }),

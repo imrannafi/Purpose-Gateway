@@ -1,14 +1,17 @@
 import db from "./mockData.js";
+import live from "./live.js";
+import { withDuplicateFlags } from "../lib/transactions.js";
 
 /**
  * API service layer — the ONLY module the UI talks to.
  *
- * Every function returns a Promise. While USE_MOCK is true they resolve from
- * ./mockData.js. When the backend + database are live, set USE_MOCK = false:
- * each function already calls the REST endpoint written in its comment and
- * expects the same response shape (see /database/README.md → "API contract").
+ * Every function returns a Promise. By default the dashboard is LIVE: the
+ * functions come from ./live.js (Purpose Gateway via Supabase, scoped to the
+ * signed-in merchant). Set VITE_USE_MOCK=true to use the mock data in
+ * ./mockData.js instead (the design reference); the functions below are the
+ * mock implementations, with the same response shapes.
  */
-const USE_MOCK = true;
+export const USE_MOCK = import.meta.env.VITE_USE_MOCK === "true";
 const BASE_URL = "/api/v1";
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -45,33 +48,6 @@ function toTxDTO(tx) {
     customer_phone: c.phone || null,
     provider_name: p ? p.name : tx.provider_code,
   };
-}
-
-function withDuplicateFlags(rows) {
-  const flagged = rows.map((tx) => ({ ...tx, is_duplicate: Boolean(tx.is_duplicate), duplicate_of: tx.duplicate_of || null }));
-  const chronological = [...flagged].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-  for (let i = 0; i < chronological.length; i++) {
-    const current = chronological[i];
-    if (["failed", "cancelled"].includes(current.status)) continue;
-    const currentTime = new Date(current.created_at).getTime();
-    for (let j = i - 1; j >= 0; j--) {
-      const previous = chronological[j];
-      const elapsed = currentTime - new Date(previous.created_at).getTime();
-      if (elapsed > 10 * 60 * 1000) break;
-      if (["failed", "cancelled"].includes(previous.status)) continue;
-      const samePayer = current.card_last4 && previous.card_last4
-        ? current.card_last4 === previous.card_last4
-        : current.payer_account_masked && previous.payer_account_masked
-          ? current.payer_account_masked === previous.payer_account_masked
-          : current.customer_id === previous.customer_id;
-      if (current.amount_minor !== previous.amount_minor || current.provider_code !== previous.provider_code || !samePayer) continue;
-      current.is_duplicate = true;
-      current.duplicate_of = previous.public_id;
-      previous.is_duplicate = true;
-      break;
-    }
-  }
-  return flagged;
 }
 
 const api = {
@@ -546,7 +522,7 @@ const api = {
   },
 };
 
-export default api;
+export default USE_MOCK ? api : { ...api, ...live };
 
 /** Current time: pinned to the mock snapshot while USE_MOCK is true. */
 export const now = () => (USE_MOCK ? new Date(db.MOCK_NOW) : new Date());

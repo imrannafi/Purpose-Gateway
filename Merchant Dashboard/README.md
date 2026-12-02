@@ -2,6 +2,21 @@
 
 A responsive merchant dashboard for Purpose Gateway, built with **React 19** and **Vite**.
 
+## Live data
+
+The dashboard is **live by default**: merchants sign in (Supabase Auth) and see their
+real Purpose Gateway payments. Reads go straight to Supabase, and row-level security limits every query
+to the signed-in member's merchant. Refunds go through the `dashboard` Edge Function
+and the provider, the same path as the merchant API.
+
+- **Live:** transactions (search, filters, duplicate flags, details), dashboard KPIs, revenue chart, balance
+  (net of refunds), refunds (list + create), payment providers, team, business profile, password change,
+  and notifications (from recent payments).
+- **Not connected yet:** payouts, payment links, team invitations, support requests and two-factor sign-in.
+  These show empty states and say so when you try an action.
+- **Mock mode:** set `VITE_USE_MOCK=true` to use the original design data (no sign-in).
+- Optional: `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (both are public values; defaults are built in).
+
 ## Run
 
 ```bash

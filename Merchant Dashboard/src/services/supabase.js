@@ -1,0 +1,11 @@
+/* Supabase client for the merchant dashboard.
+   The URL and publishable key are public values (safe in the browser); every
+   read is limited to the signed-in member's merchant by row-level security. */
+import { createClient } from "@supabase/supabase-js";
+
+export const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || "https://afxkblqmnburvqmjgffk.supabase.co").replace(/\/+$/, "");
+const PUBLISHABLE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "sb_publishable_CTDPZKiIUIZTv5Bj9l72jg_5zdV5XDU";
+
+export const supabase = createClient(SUPABASE_URL, PUBLISHABLE_KEY, {
+  auth: { persistSession: true, autoRefreshToken: true, storageKey: "pg.merchant.auth" },
+});
