@@ -44,7 +44,7 @@ function ProfileMenu() {
       <button className="profile__btn" id="profileBtn" ref={triggerRef} aria-haspopup="menu" aria-expanded={open ? "true" : "false"} aria-controls="profileMenu" onClick={() => toggle()}>
         <Avatar id="profileAvatar" />
         <span className="profile__meta">
-          <span className="profile__name" id="profileName">{user ? user.full_name : "Imran Un Nafi"}</span>
+          <span className="profile__name" id="profileName">{user ? user.full_name : ""}</span>
           <span className="profile__role" id="profileRole">{user ? user.display_title : "Merchant"}</span>
         </span>
         <Icon id="i-chevron-down" className="profile__chev" />

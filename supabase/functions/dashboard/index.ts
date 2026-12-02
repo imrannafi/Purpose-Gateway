@@ -11,6 +11,7 @@
 //   POST /merchants/:id/webhooks/test        { environment, url? }
 //   POST /merchants/:id/payments             { environment, …create payment body }
 //   POST /merchants/:id/payments/:paymentId/cancel { environment }
+//   POST /merchants/:id/payments/:paymentId/refunds { environment, amount_minor?, reason? }
 //
 // Reads (transactions, keys list, logs …) go straight to Supabase from the
 // dashboards and are protected by RLS.
@@ -21,6 +22,7 @@ import { cancelPayment, createPayment, getMerchantPayment, paymentJson } from ".
 import type { Environment } from "../_shared/providers.ts";
 import { parseCreatePayment, webhookUrl } from "../_shared/validate.ts";
 import { getOrCreateSigningSecret, rotateSigningSecret, signPayload } from "../_shared/webhooks.ts";
+import { refundPayment } from "../_shared/refunds.ts";
 
 const EVENTS = ["payment.created", "payment.succeeded", "payment.attempt_failed", "payment.cancelled", "payment.expired", "refund.succeeded", "refund.failed"];
 
@@ -167,6 +169,17 @@ async function route(req: Request, user: DashboardUser, merchantId: string, sub:
     const updated = await cancelPayment(tx, "merchant", "dashboard");
     await audit(user, merchantId, "payment.cancelled_from_dashboard", { payment_id: cancel[1] });
     return json({ payment: await paymentJson(updated) }, 200, "public");
+  }
+
+  const refundMatch = sub.match(/^\/payments\/(PGT-\d{1,18})\/refunds$/);
+  if (refundMatch && isPost) {
+    await requireMember(user, merchantId, ["owner", "admin", "finance"]);
+    const environment = environmentOf(body.environment);
+    const tx = await getMerchantPayment(merchantId, environment, refundMatch[1]);
+    const amount = body.amount_minor === undefined || body.amount_minor === null ? null : Number(body.amount_minor);
+    const result = await refundPayment(tx, { amountMinor: amount, reason: body.reason, note: body.note, source: "dashboard" });
+    await audit(user, merchantId, "refund.created_from_dashboard", { payment_id: refundMatch[1], amount_minor: result.refund.amount_minor });
+    return json(result, 201, "public");
   }
 
   throw new HttpError(404, "not_found", "Not found.");

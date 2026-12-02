@@ -19,7 +19,7 @@ export function AppDataProvider({ children }) {
   const { toast } = useToast();
   const [merchant, setMerchant] = useState(null);
   const [user, setUser] = useState(null);
-  const [firstName, setFirstName] = useState("Imran");
+  const [firstName, setFirstName] = useState("");
   const [profilePicture, setProfilePicture] = useState(null);
   const [ready, setReady] = useState(false);
   const [balance, setBalance] = useState(null);
