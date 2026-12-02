@@ -11,12 +11,11 @@ import { DEFAULT_GAPS, detectBrand, validators } from "./cardUtils.js";
 const FIELD_IDS = ["cardNumber", "cardName", "cardExpiry", "cardCvv"];
 
 export default function CardPanel({ active, showSeq }) {
-  const { api, sessionRef, order, onPaid } = useCheckout();
+  const { payment, methodInfo, startAttempt } = useCheckout();
 
   const formRef = useRef(null);
   const stageRef = useRef(null);
   const inputs = { cardNumber: useRef(null), cardName: useRef(null), cardExpiry: useRef(null), cardCvv: useRef(null) };
-  const saveRef = useRef(null);
   const unflipTimer = useRef(null);
 
   const [digits, setDigits] = useState("");
@@ -38,7 +37,7 @@ export default function CardPanel({ active, showSeq }) {
   useEffect(() => () => clearTimeout(unflipTimer.current), []);
 
   const brand = detectBrand(digits);
-  const total = order?.total_minor || 0;
+  const total = payment?.amount_minor || 0;
 
   /* ---------------- Helpers ---------------- */
   const values = () => ({
@@ -130,33 +129,20 @@ export default function CardPanel({ active, showSeq }) {
     const bad = FIELD_IDS[results.indexOf(false)];
     if (bad) { inputs[bad].current.focus(); setShake((n) => n + 1); return; }
 
-    const v = values();
-    const d = v.number.replace(/\D/g, "");
-    const b = detectBrand(d);
-    const [mm, yy] = v.expiry.split("/").map((s) => s.trim());
-    setLoadingLabel("Securing card…");
+    const b = detectBrand(values().number.replace(/\D/g, ""));
+    // Card data is NEVER sent to Purpose Gateway. The card processor collects it on
+    // its own PCI-compliant hosted page; this form only previews the card. We start a
+    // provider attempt and redirect there (no card fields in the request).
+    const cardProviders = methodInfo("card")?.providers ?? [];
+    const provider = cardProviders.find((x) => x.available && x.code === b?.id) ?? cardProviders.find((x) => x.available);
+    setLoadingLabel("Opening secure card page…");
     setLoading(true);
     flip(false);
     setProcessing(true);
     try {
-      // PAN/CVV go only to the processor's tokenizer — never to our backend.
-      const tok = await api.tokenizeCard({ number: d, exp_month: +mm, exp_year: 2000 + +yy, cvc: v.cvv, name: v.name.trim(), brand: b?.id });
-      setLoadingLabel("Processing payment…");
-      const payment = await api.createPayment({
-        checkout_session_id: sessionRef.current.id,
-        order_id: order.id,
-        method_code: "card",
-        provider_code: b?.id || "card",
-        amount_minor: order.total_minor,
-        currency: order.currency,
-        details: {
-          token: tok.token, brand: tok.brand || b?.id || "unknown", last4: tok.last4 || d.slice(-4),
-          exp_month: +mm, exp_year: 2000 + +yy, cardholder_name: v.name.trim(), save_card: saveRef.current.checked,
-        },
-      });
-      if (payment.status === "requires_action" && payment.redirect_url) { location.assign(payment.redirect_url); return; } // 3-D Secure
-      if (payment.status !== "succeeded") throw new Error("The card was not charged. Please try again.");
-      onPaid({ payment, method: "card", detail: `${b ? b.label : "Card"} •••• ${d.slice(-4)}` });
+      if (!provider) throw new Error("Card payments are not available yet.");
+      await startAttempt(provider.code);
+      return;
     } catch (err) {
       setFormError(err.message || "Payment failed. Please try again.");
       setShake((n) => n + 1);
@@ -242,11 +228,6 @@ export default function CardPanel({ active, showSeq }) {
           </div>
         </Field>
       </div>
-      <label className="check">
-        <input type="checkbox" name="saveCard" id="saveCard" ref={saveRef} />
-        <span className="check__box"><svg><use href="#i-check" /></svg></span>
-        Save this card for faster checkout
-      </label>
 
       <PayButton type="submit" id="cardPayBtn" label={`Pay ${money(total)}`} loading={loading} loadingLabel={loadingLabel} shake={shake} />
       <p className="form-error" role="alert">{formError}</p>

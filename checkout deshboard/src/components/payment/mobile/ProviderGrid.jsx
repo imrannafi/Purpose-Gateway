@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import LogoTile from "../../common/LogoTile.jsx";
 
-/** Step 1 of mobile banking: searchable provider grid (rendered from payment_providers). */
+const REASON_LABEL = { integration_pending: "Integration pending", disabled: "Unavailable", not_supported: "Not available" };
+
+/** Step 1 of mobile banking: searchable provider grid (from payment_providers, with live availability). */
 export default function ProviderGrid({ providers, selected, onChoose }) {
   const [query, setQuery] = useState("");
   const gridRef = useRef(null);
@@ -12,7 +14,7 @@ export default function ProviderGrid({ providers, selected, onChoose }) {
   const onKeyDown = (e) => {
     const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
     if (!keys[e.key]) return;
-    const cards = Array.from(gridRef.current.querySelectorAll(".mfs-card:not([hidden])"));
+    const cards = Array.from(gridRef.current.querySelectorAll(".mfs-card:not([hidden]):not([disabled])"));
     const i = cards.indexOf(document.activeElement);
     if (i < 0) return;
     e.preventDefault();
@@ -33,9 +35,10 @@ export default function ProviderGrid({ providers, selected, onChoose }) {
           <button
             key={p.code}
             type="button"
-            className={"mfs-card" + (p.code === selected ? " is-picked" : "")}
+            className={"mfs-card" + (p.code === selected ? " is-picked" : "") + (p.available ? "" : " is-unavailable")}
             role="radio"
             aria-checked={p.code === selected}
+            disabled={!p.available}
             data-code={p.code}
             style={{ "--i": i }}
             hidden={!matches(p)}
@@ -43,7 +46,7 @@ export default function ProviderGrid({ providers, selected, onChoose }) {
           >
             <LogoTile provider={p} className="mfs-card__logo" />
             <span className="mfs-card__name">{p.name}</span>
-            <span className="mfs-card__bank">{p.operator_name}</span>
+            <span className="mfs-card__bank">{p.available ? p.operator_name : REASON_LABEL[p.reason] ?? "Unavailable"}</span>
             <span className="mfs-card__check" aria-hidden="true"><svg><use href="#i-check" /></svg></span>
           </button>
         ))}

@@ -4,7 +4,6 @@ import { money } from "../../lib/format.js";
 import { useAnimatedNumber } from "../../hooks/useAnimatedNumber.js";
 import SummaryHero from "./SummaryHero.jsx";
 import OrderItems from "./OrderItems.jsx";
-import CouponForm from "./CouponForm.jsx";
 
 function Features() {
   return (
@@ -15,7 +14,7 @@ function Features() {
       </li>
       <li>
         <svg className="features__icon"><use href="#i-bolt" /></svg>
-        <div><strong>Instant Confirmation</strong><span>Get your order confirmation in seconds.</span></div>
+        <div><strong>Verified with your provider</strong><span>Payments are confirmed directly with the payment provider.</span></div>
       </li>
       <li>
         <svg className="features__icon features__icon--outline"><use href="#i-headset" /></svg>
@@ -25,54 +24,61 @@ function Features() {
   );
 }
 
+function MerchantChip({ merchant }) {
+  if (!merchant) return null;
+  let host = null;
+  try { host = merchant.website_url ? new URL(merchant.website_url).host : null; } catch { /* ignore */ }
+  const initials = merchant.name.replace(/[^A-Za-z0-9 ]/g, "").split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "M";
+  return (
+    <div className="merchant-chip">
+      <span className="merchant-chip__logo">
+        {merchant.logo_url ? <img src={merchant.logo_url} alt={merchant.name + " logo"} /> : initials}
+      </span>
+      <span className="merchant-chip__text">
+        <small>Paying</small>
+        <strong>{merchant.name}</strong>
+        {host && <span>{host}</span>}
+      </span>
+    </div>
+  );
+}
+
 export default function OrderSummary() {
-  const { order, openDetails } = useCheckout();
+  const { payment, merchant } = useCheckout();
   const [totalRef, animateTotal, setTotal] = useAnimatedNumber();
 
   useEffect(() => { setTotal(0); }, [setTotal]);
   useEffect(() => {
-    if (order) animateTotal(order.total_minor, { duration: 700 });
-  }, [order?.total_minor]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const discount = order?.discount_minor || 0;
+    if (payment) animateTotal(payment.amount_minor, { duration: 700 });
+  }, [payment?.amount_minor]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <aside className="card summary" aria-labelledby="summaryTitle">
       <SummaryHero />
 
       <div className="summary__body">
-        <OrderItems items={order?.items} />
+        <MerchantChip merchant={merchant} />
+        <OrderItems payment={payment} merchant={merchant} />
 
         <dl className="breakdown">
           <div className="breakdown__row">
             <dt><svg><use href="#i-gift" /></svg>Subtotal</dt>
-            <dd id="subtotal">{money(order?.subtotal_minor)}</dd>
+            <dd id="subtotal">{money(payment?.amount_minor)}</dd>
           </div>
           <div className="breakdown__row">
-            <dt><svg><use href="#i-discount" /></svg>Discount</dt>
-            <dd id="discount" className={discount > 0 ? "is-discount" : undefined}>{"- " + money(discount)}</dd>
+            <dt><svg><use href="#i-tag" /></svg>Order ID</dt>
+            <dd id="orderRef">{payment?.order_id || "—"}</dd>
           </div>
           <div className="breakdown__row">
-            <dt><svg><use href="#i-truck" /></svg>Delivery Charge</dt>
-            <dd id="delivery">{money(order?.delivery_charge_minor)}</dd>
+            <dt><svg><use href="#i-shield-o" /></svg>Payment ID</dt>
+            <dd id="paymentRef">{payment?.payment_id || "—"}</dd>
           </div>
         </dl>
-
-        <CouponForm />
 
         <div className="total">
           <span className="total__label"><span className="total__icon"><svg><use href="#i-tag" /></svg></span>Total Amount</span>
           <strong className="total__value" id="total" ref={totalRef}></strong>
         </div>
-
-        <button className="promo" type="button" onClick={() => openDetails("group")}>
-          <span className="promo__icon"><svg><use href="#i-users" /></svg></span>
-          <span className="promo__text">
-            <strong>Group Payment <em className="badge badge--new">New</em></strong>
-            <span>Pay together with your friends or group</span>
-          </span>
-          <svg className="promo__chev"><use href="#i-chevron-right" /></svg>
-        </button>
 
         <Features />
       </div>

@@ -9,10 +9,10 @@ const STEPS = [
 ];
 
 export default function Stepper() {
-  const { step, groupLocked, backToMethods } = useCheckout();
+  const { step, backToMethods } = useCheckout();
 
   return (
-    <ol className={cx("stepper", step === 2 && !groupLocked && "can-go-back")} id="stepper" aria-label="Checkout progress">
+    <ol className={cx("stepper", step === 2 && "can-go-back")} id="stepper" aria-label="Checkout progress">
       {STEPS.map(({ n, label }, i) => (
         <Fragment key={n}>
           {i > 0 && (
