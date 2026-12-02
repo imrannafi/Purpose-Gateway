@@ -56,6 +56,22 @@ const checkoutApi = {
   cancel: (token) => call(`/sessions/${token}/cancel`, { method: "POST" }),
   /** GET /sessions/:token/return → session after server-side provider verification */
   verifyReturn: (token) => call(`/sessions/${token}/return`),
+  /** POST /sessions/:token/group → session with the new group (share links for everyone) */
+  createGroup: (token, organizerName, friends) =>
+    call(`/sessions/${token}/group`, { method: "POST", body: { organizer_name: organizerName, friends } }),
+  /** POST /sessions/:token/group/cancel → session (group removed, other methods available again) */
+  cancelGroup: (token) => call(`/sessions/${token}/group/cancel`, { method: "POST" }),
+};
+
+/* Group share links: /group/<gp_token> (a friend's own share). */
+export function shareTokenFromUrl() {
+  const m = window.location.pathname.match(/^\/group\/(gp_[0-9A-Za-z]{32})\/?$/);
+  return m ? m[1] : null;
+}
+export const shareApi = {
+  get: (t) => call(`/group/${t}`),
+  pay: (t, providerCode, payerAccount) => call(`/group/${t}/attempts`, { method: "POST", body: { provider_code: providerCode, payer_account: payerAccount } }),
+  verifyReturn: (t) => call(`/group/${t}/return`),
 };
 
 export default checkoutApi;

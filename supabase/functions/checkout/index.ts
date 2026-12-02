@@ -9,10 +9,21 @@
 //   POST /sessions/:token/attempts   start paying with a provider { provider_code, payer_account? }
 //   POST /sessions/:token/cancel     customer cancels → returns merchant cancel URL
 //   GET  /sessions/:token/return     after the provider redirect: verify server-side
+//   POST /sessions/:token/group      start a group payment { organizer_name, friends: [{ name, phone }] }
+//   POST /sessions/:token/group/cancel  cancel the group before anyone paid
+//
+// Group share links (a friend only knows their own gp_ token):
+//   GET  /group/:invite              share page: merchant, order, your share, who has paid
+//   POST /group/:invite/attempts     pay your share { provider_code, payer_account }
+//   GET  /group/:invite/return       after the provider redirect: verify the share
 import { db, must } from "../_shared/db.ts";
 import { clientIp, env, errorResponse, HttpError, json, preflight, readJson, routePath } from "../_shared/http.ts";
 import { cancelPayment, expireIfDue, loadTx, OPEN_STATUSES, verifyWithProvider, type TxRow } from "../_shared/payments.ts";
 import { adapterFor, availability, type Environment } from "../_shared/providers.ts";
+import {
+  cancelGroup, createGroup, groupViewForOrganizer, loadGroupForTx, loadMemberByToken, shareView, startShareAttempt,
+  verifyOpenShares, verifyShare,
+} from "../_shared/group.ts";
 
 const TOKEN_RE = /^cs_(test|live)_[0-9A-Za-z]{32}$/;
 
@@ -20,7 +31,9 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return preflight("public")!;
   try {
     const path = routePath(req, "checkout");
-    const m = path.match(/^\/sessions\/([^/]+)(\/(attempts|cancel|return))?$/);
+    const g = path.match(/^\/group\/([^/]+)(\/(attempts|return))?$/);
+    if (g) return await groupShare(req, g[1], g[3]);
+    const m = path.match(/^\/sessions\/([^/]+)(\/(attempts|cancel|return|group|group\/cancel))?$/);
     if (!m) throw new HttpError(404, "not_found", "Not found.");
     const [, token, , action] = m;
     if (!TOKEN_RE.test(token)) throw new HttpError(404, "session_not_found", "This checkout link is invalid.");
@@ -28,13 +41,26 @@ Deno.serve(async (req) => {
     const tx = await loadByToken(token);
     if (!action && req.method === "GET") return json(await sessionView(tx), 200, "public");
     if (action === "attempts" && req.method === "POST") return await startAttempt(req, tx);
+    if (action === "group" && req.method === "POST") {
+      await createGroup(tx, await readJson(req, 4096));
+      return json(await sessionView((await loadTx({ id: tx.id }))!), 201, "public");
+    }
+    if (action === "group/cancel" && req.method === "POST") {
+      await cancelGroup(tx);
+      return json(await sessionView((await loadTx({ id: tx.id }))!), 200, "public");
+    }
     if (action === "cancel" && req.method === "POST") {
+      const grp = await loadGroupForTx(tx);
+      if (grp && grp.group.collected_minor > 0 && OPEN_STATUSES.includes(tx.status)) {
+        throw new HttpError(409, "group_has_payments", "Some of your group have already paid, so this payment can't be cancelled here.");
+      }
       const updated = OPEN_STATUSES.includes(tx.status) ? await cancelPayment(tx, "customer", "checkout") : tx;
       return json({ ...(await sessionView(updated)) }, 200, "public");
     }
     if (action === "return" && req.method === "GET") {
       const r = await verifyWithProvider(tx);
-      return json({ verified: r.verified, ...(await sessionView(r.tx)) }, 200, "public");
+      await verifyOpenShares(tx);
+      return json({ verified: r.verified, ...(await sessionView((await loadTx({ id: tx.id }))!)) }, 200, "public");
     }
     throw new HttpError(405, "method_not_allowed", "Method not allowed.");
   } catch (err) {
@@ -98,6 +124,7 @@ async function sessionView(tx: TxRow) {
       website_url: detail.merchants.website_url,
     },
     methods: await methodsFor(detail.environment),
+    group: await groupViewForOrganizer(tx),
     redirect_url: merchantRedirect(tx, publicStatus, detail.merchant_order_ref),
   };
 }
@@ -121,22 +148,26 @@ async function methodsFor(environment: Environment) {
       demo: a.available && adapterFor(p.code)?.demo === true,
     });
   }
+  const mfsAvailable = ((byMethod.mobile_banking ?? []) as Array<{ available: boolean }>).some((p) => p.available);
   const summary = (code: string, guestSupported: boolean) => {
     const list = (byMethod[code] ?? []) as Array<{ available: boolean }>;
-    const available = guestSupported && list.some((p) => p.available);
+    // Group shares are paid with mobile banking, so the group method also needs an MFS provider.
+    const available = guestSupported && list.some((p) => p.available) && (code !== "group" || mfsAvailable);
     return { code, available, reason: available ? null : guestSupported ? "integration_pending" : "not_supported", providers: list };
   };
   return [
     summary("card", true),
     summary("mobile_banking", true),
-    // Wallet needs a customer account; group payment needs provider request-to-pay.
-    summary("wallet", false),
-    summary("group", false),
+    summary("wallet", true),
+    summary("group", true),
   ];
 }
 
 async function startAttempt(req: Request, tx: TxRow): Promise<Response> {
   if (!OPEN_STATUSES.includes(tx.status)) throw new HttpError(409, "payment_closed", "This payment can no longer be paid.");
+  if (await loadGroupForTx(tx)) {
+    throw new HttpError(409, "group_in_progress", "A group payment is in progress for this order. Cancel the group first to pay another way.");
+  }
   const body = await readJson(req, 4096);
   const code = typeof body.provider_code === "string" ? body.provider_code : "";
   const provider = must(await db().from("payment_providers")
@@ -167,4 +198,28 @@ async function startAttempt(req: Request, tx: TxRow): Promise<Response> {
   must(await db().from("transactions").update({ status: "requires_action", payment_method_id: provider.payment_method_id, provider_id: provider.id })
     .eq("id", tx.id).in("status", OPEN_STATUSES), "mark requires_action");
   return json({ redirect_url: created.redirectUrl }, 200, "public");
+}
+
+/** A friend's share page. Exposes only that member's link-scoped data. */
+async function groupShare(req: Request, invite: string, action: string | undefined): Promise<Response> {
+  const { member, txId } = await loadMemberByToken(invite);
+  let tx = await expireIfDue((await loadTx({ id: txId }))!);
+  if (action === "attempts" && req.method === "POST") {
+    return json(await startShareAttempt(req, invite, await readJson(req, 4096), tx), 200, "public");
+  }
+  if (action === "return" && req.method === "GET") {
+    await verifyShare(member.id);
+    tx = (await loadTx({ id: txId }))!;
+  } else if (action || req.method !== "GET") {
+    throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+  }
+  const view = await sessionView(tx);
+  const mfs = (view.methods.find((m) => m.code === "mobile_banking")?.providers ?? []) as unknown[];
+  // Only the organizer's own link leads back to the checkout session (friends never see the session token).
+  const checkoutUrl = member.is_organizer && tx.checkout_sessions
+    ? `${env("CHECKOUT_BASE_URL").replace(/\/+$/, "")}/checkout/${tx.checkout_sessions.public_token}`
+    : null;
+  return json({
+    ...(await shareView(invite, view.payment.status, view.merchant, view.payment)), providers: mfs, checkout_url: checkoutUrl,
+  }, 200, "public");
 }

@@ -52,3 +52,13 @@ export const validators = {
     return "";
   },
 };
+
+/** Published demo test cards (the demo card processor accepts only these). */
+export const TEST_CARDS = [
+  { number: "4242424242424242", display: "4242 4242 4242 4242", outcome: "Visa · approved", ok: true },
+  { number: "5555555555554444", display: "5555 5555 5555 4444", outcome: "Mastercard · approved", ok: true },
+  { number: "378282246310005", display: "3782 822463 10005", outcome: "Amex · approved", ok: true },
+  { number: "4000000000000002", display: "4000 0000 0000 0002", outcome: "Visa · declined", ok: false },
+  { number: "4000000000009995", display: "4000 0000 0000 9995", outcome: "Visa · insufficient funds", ok: false },
+];
+export const testCardFor = (digits) => TEST_CARDS.find((c) => c.number === digits) || null;

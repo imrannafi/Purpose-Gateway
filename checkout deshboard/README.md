@@ -36,9 +36,22 @@ no merchant accounts with these providers, so in step 4 the customer goes to the
   merchant's signed webhook (`payment.succeeded` / `payment.attempt_failed`).
 - Refunds (`POST /v1/payments/:id/refunds`) are confirmed by the demo adapter.
 
+The other methods are demo integrations too:
+
+- **Card** (Visa, Mastercard, Amex) via the demo card processor. Only these test
+  cards are accepted, and only their last 4 digits leave the browser:
+  `4242 4242 4242 4242` (approved), `5555 5555 5555 4444` (approved),
+  `3782 822463 10005` (approved), `4000 0000 0000 0002` (declined),
+  `4000 0000 0000 9995` (insufficient funds). Any future expiry and any CVV work.
+- **Purpose Wallet** with a demo balance of ৳50,000. Larger payments are declined.
+- **Group payment:** the order is split equally between the customer and 1–4
+  friends. Each person gets a private link (`/group/gp_…`) and pays their share with
+  any mobile-banking provider. The payment succeeds once every share is collected.
+  Google Pay and Apple Pay stay **Integration pending**: there is no demo for real
+  third-party wallet brands.
+
 Demo adapters work with **test keys only** (set the Edge Function secret
-`DEMO_PROVIDERS_LIVE=true` to allow them with live keys). Cards, wallets and group
-payments stay **Integration pending**. To replace a demo provider with a real
+`DEMO_PROVIDERS_LIVE=true` to allow them with live keys). To replace a demo provider with a real
 integration, register a real adapter under the same code in
 `supabase/functions/_shared/providers.ts`.
 

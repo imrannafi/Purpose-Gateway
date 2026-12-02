@@ -12,7 +12,8 @@
 // queues the merchant's signed webhook, even if the customer closes the tab.
 // No real money moves, and no real OTP or PIN is ever requested.
 import { db, must } from "../_shared/db.ts";
-import { demoTrxId, maskAccount } from "../_shared/demo_provider.ts";
+import { DEMO_WALLET_BALANCE_MINOR, demoTrxId, maskPayer } from "../_shared/demo_provider.ts";
+import { verifyShare } from "../_shared/group.ts";
 import { errorResponse, HttpError, json, preflight, readJson, routePath } from "../_shared/http.ts";
 import { loadTx, verifyWithProvider } from "../_shared/payments.ts";
 
@@ -21,6 +22,7 @@ const MAX_OTP_ATTEMPTS = 3;
 
 interface DemoRow {
   id: string; attempt_id: string; provider_code: string; environment: string; merchant_name: string;
+  kind: "mfs" | "card" | "wallet"; scenario: string | null;
   amount_minor: number; currency: string; payer_account: string | null; otp: string; otp_attempts: number;
   status: "pending" | "authorized" | "declined" | "failed"; failure_code: string | null; failure_message: string | null;
   trx_id: string | null; return_url: string; expires_at: string; decided_at: string | null;
@@ -75,8 +77,10 @@ async function decide(row: DemoRow, patch: Partial<DemoRow>): Promise<DemoRow> {
 /** Provider → gateway notification (IPN). Verification is idempotent. */
 async function notifyGateway(row: DemoRow): Promise<void> {
   try {
-    const attempt = must(await db().from("payment_attempts").select("transaction_id").eq("id", row.attempt_id).maybeSingle(), "load attempt") as { transaction_id: string } | null;
+    const attempt = must(await db().from("payment_attempts").select("transaction_id, group_member_id").eq("id", row.attempt_id).maybeSingle(), "load attempt") as
+      { transaction_id: string; group_member_id: string | null } | null;
     if (!attempt) return;
+    if (attempt.group_member_id) { await verifyShare(attempt.group_member_id); return; }
     const tx = await loadTx({ id: attempt.transaction_id });
     if (tx) await verifyWithProvider(tx);
   } catch (e) {
@@ -104,7 +108,16 @@ async function authorize(req: Request, row: DemoRow): Promise<DemoRow> {
   }
 
   const name = await providerName(row.provider_code);
-  const simulate = typeof body.simulate === "string" ? body.simulate : "";
+  // Cards: the test card decides. Wallet: the demo balance decides first.
+  const simulate = row.kind === "card" ? (row.scenario ?? "approve")
+    : row.scenario === "insufficient_balance" ? "insufficient_balance"
+    : typeof body.simulate === "string" ? body.simulate : "";
+  if (simulate === "card_declined") {
+    return await decide(row, { status: "failed", failure_code: "card_declined", failure_message: "Your card was declined by the issuing bank." });
+  }
+  if (simulate === "insufficient_funds") {
+    return await decide(row, { status: "failed", failure_code: "insufficient_funds", failure_message: "Your card has insufficient funds." });
+  }
   if (simulate === "insufficient_balance") {
     return await decide(row, { status: "failed", failure_code: "insufficient_balance", failure_message: `Insufficient balance in your ${name} account.` });
   }
@@ -141,7 +154,11 @@ async function view(row: DemoRow) {
     amount: Math.round(row.amount_minor) / 100,
     amount_minor: row.amount_minor,
     currency: row.currency,
-    payer_masked: maskAccount(row.payer_account) ?? null,
+    payer_masked: maskPayer(row.kind, row.payer_account) ?? null,
+    kind: row.kind,
+    // Cards: the outcome is set by the test card, shown so the presenter knows what will happen.
+    card_scenario: row.kind === "card" ? row.scenario : null,
+    wallet_balance_minor: row.kind === "wallet" ? DEMO_WALLET_BALANCE_MINOR : null,
     environment: row.environment,
     expires_at: row.expires_at,
     // The demo "SMS": shown on the simulator page instead of being texted to a phone.
