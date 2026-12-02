@@ -19,8 +19,28 @@ https://checkoutdeshboard.vercel.app.
 5. Final states (paid, cancelled, expired) send the customer back to the
    merchant's `success_url` / `cancel_url`.
 
-Nothing is simulated. Until a provider integration is connected, every method is
-shown as **Integration pending** and no payment can be completed.
+## Demo provider integrations (university showcase)
+
+The 11 mobile-banking providers (bKash, Nagad, Rocket, Upay, Tap, SureCash,
+OK Wallet, mCash, MyCash, FirstCash, CellFin) are connected through **demo
+adapters** (`supabase/functions/_shared/demo_provider.ts`). Purpose Gateway has
+no merchant accounts with these providers, so in step 4 the customer goes to the
+**demo payment simulator** at `/demo-pay/dpay_…` instead of the real provider:
+
+- It is labelled as a demo on every screen and is not affiliated with the providers.
+- It shows a demo verification code ("Demo SMS") and never asks for a real PIN or OTP.
+- The customer can **approve**, **cancel**, or simulate **insufficient balance** /
+  **limit exceeded**. Three wrong codes cancel the attempt.
+- The outcome is sent to the gateway like a provider IPN. The gateway then verifies
+  it server-to-server (`verifyPayment`), updates the payment and sends the
+  merchant's signed webhook (`payment.succeeded` / `payment.attempt_failed`).
+- Refunds (`POST /v1/payments/:id/refunds`) are confirmed by the demo adapter.
+
+Demo adapters work with **test keys only** (set the Edge Function secret
+`DEMO_PROVIDERS_LIVE=true` to allow them with live keys). Cards, wallets and group
+payments stay **Integration pending**. To replace a demo provider with a real
+integration, register a real adapter under the same code in
+`supabase/functions/_shared/providers.ts`.
 
 ## Configuration
 

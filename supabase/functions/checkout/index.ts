@@ -118,6 +118,7 @@ async function methodsFor(environment: Environment) {
       code: p.code, name: p.name, name_bn: p.name_bn, operator_name: p.provider_operators?.legal_name ?? null,
       logo_url: p.logo_url, account_number_length: p.account_number_length,
       available: a.available, reason: a.available ? null : a.reason,
+      demo: a.available && adapterFor(p.code)?.demo === true,
     });
   }
   const summary = (code: string, guestSupported: boolean) => {

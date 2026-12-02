@@ -6,10 +6,14 @@
 //      (credentials live in Edge Function secrets, never in the database/browser),
 //   3. payment_providers.integration_status = 'available' (set by a platform admin).
 //
-// No adapter is registered yet, so every method reports "integration_pending".
-// Nothing in this codebase simulates a provider: a payment becomes `succeeded`
-// only through gw_apply_verification() after verifyPayment() has confirmed it
-// server-to-server with the real provider.
+// Registered today: DEMO adapters for the 11 mobile-banking providers
+// (demo_provider.ts, university showcase). They send the customer to the
+// clearly labelled demo simulator instead of the real provider and work with
+// test API keys only. A payment still becomes `succeeded` only through
+// gw_apply_verification() after verifyPayment() has confirmed the outcome
+// server-to-server. Replace a demo adapter with a real one by registering it
+// under the same code below.
+import { DEMO_ADAPTERS } from "./demo_provider.ts";
 
 export type Environment = "test" | "live";
 
@@ -50,6 +54,7 @@ export interface VerifyResult {
 
 export interface ProviderAdapter {
   code: string;                               // payment_providers.code
+  demo?: boolean;                             // true for the demo simulator adapters
   isConfigured(env: Environment): boolean;    // credentials present for this environment
   createPayment(ctx: CreateContext): Promise<CreateResult>;
   verifyPayment(ctx: VerifyContext): Promise<VerifyResult>;
@@ -57,8 +62,8 @@ export interface ProviderAdapter {
     Promise<{ outcome: "succeeded" | "failed" | "pending"; providerReference?: string; raw?: Record<string, unknown> }>;
 }
 
-// Register real adapters here, e.g. `bkash: bkashAdapter`. See README → "Adding a provider".
-const ADAPTERS: Record<string, ProviderAdapter> = {};
+// Register real adapters here, e.g. `bkash: bkashAdapter` (a real adapter overrides the demo one).
+const ADAPTERS: Record<string, ProviderAdapter> = { ...DEMO_ADAPTERS };
 
 export function adapterFor(code: string): ProviderAdapter | null {
   return ADAPTERS[code] ?? null;
