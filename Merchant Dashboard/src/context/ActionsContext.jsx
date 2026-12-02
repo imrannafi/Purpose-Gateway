@@ -7,7 +7,8 @@ import WithdrawModal from "../components/modals/WithdrawModal.jsx";
 import CreateLinkModal from "../components/modals/CreateLinkModal.jsx";
 import TransactionDetailsModal from "../components/modals/TransactionDetailsModal.jsx";
 import RefundModal from "../components/modals/RefundModal.jsx";
-import { supabase } from "../services/supabase.js";
+import { AUTH_STORAGE_KEY, supabase } from "../services/supabase.js";
+import { resetLiveContext } from "../services/live.js";
 import { USE_MOCK } from "../services/api.js";
 
 /** App-wide actions reachable from several pages (the old `data-action` buttons and row menu). */
@@ -47,7 +48,19 @@ export function ActionsProvider({ children }) {
   const logout = useCallback(async () => {
     closePop();
     if (USE_MOCK) { toast("You've been logged out (demo)."); return; }
-    await supabase.auth.signOut(); // AuthGate shows the sign-in screen
+    toast("Signing out…");
+    // Local sign-out needs no network call; cap it so a stuck auth lock can't block logout.
+    try {
+      await Promise.race([supabase.auth.signOut({ scope: "local" }), new Promise((r) => setTimeout(r, 3000))]);
+    } catch (err) {
+      console.error(err);
+    }
+    // Make sure the stored session is gone, then reload into the sign-in screen.
+    try {
+      Object.keys(localStorage).filter((k) => k.startsWith(AUTH_STORAGE_KEY)).forEach((k) => localStorage.removeItem(k));
+    } catch { /* storage unavailable */ }
+    resetLiveContext();
+    window.location.replace(window.location.pathname);
   }, [closePop, toast]);
 
   const value = useMemo(() => ({ openWithdraw, openCreateLink, openRefund, showTransaction, logout }),
