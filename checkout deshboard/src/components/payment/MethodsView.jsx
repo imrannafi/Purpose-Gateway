@@ -93,11 +93,11 @@ export default function MethodsView() {
           chips={<i className="chip-count" id="mfsMethodCount">{`${mobileCount} providers`}</i>}
         />
         <MethodTile
-          method="wallet" index={2} icon="i-wallet" iconClass="method__icon--wallet" marked={marked} onChoose={() => {}}
+          method="wallet" index={2} icon="i-wallet" iconClass="method__icon--wallet" marked={marked} onChoose={() => chooseMethod("wallet")}
           info={methodInfo("wallet")} title="Wallet" desc="Pay from your Purpose Wallet balance" chips={null}
         />
         <MethodTile
-          method="group" index={3} icon="i-users" iconClass="method__icon--group" marked={marked} onChoose={() => {}}
+          method="group" index={3} icon="i-users" iconClass="method__icon--group" marked={marked} onChoose={() => chooseMethod("group")}
           info={methodInfo("group")} title="Group Payment" desc="Collect from friends on any mobile banking"
           badge={<em className="badge badge--popular">Popular</em>} chips={null}
         />

@@ -6,7 +6,7 @@ import { useReplay } from "../../../hooks/useReplay.js";
 import Field, { fieldAria, fieldState } from "../../common/Field.jsx";
 import PayButton from "../../common/PayButton.jsx";
 import Card3D from "./Card3D.jsx";
-import { DEFAULT_GAPS, detectBrand, validators } from "./cardUtils.js";
+import { DEFAULT_GAPS, detectBrand, TEST_CARDS, testCardFor, validators } from "./cardUtils.js";
 
 const FIELD_IDS = ["cardNumber", "cardName", "cardExpiry", "cardCvv"];
 
@@ -37,6 +37,22 @@ export default function CardPanel({ active, showSeq }) {
   useEffect(() => () => clearTimeout(unflipTimer.current), []);
 
   const brand = detectBrand(digits);
+  const cardDemo = (methodInfo("card")?.providers ?? []).some((p) => p.available && p.demo);
+
+  /** Fill the form with a test card (number, a future expiry, a name, a CVV). */
+  const fillTestCard = (c) => {
+    const n = inputs.cardNumber.current;
+    n.value = c.number;
+    onNumberInput();
+    if (!inputs.cardName.current.value) { inputs.cardName.current.value = "Demo Customer"; setName("Demo Customer"); }
+    const yy = String((new Date().getFullYear() + 3) % 100).padStart(2, "0");
+    inputs.cardExpiry.current.value = `12 / ${yy}`;
+    setExpiryDigits(`12${yy}`);
+    inputs.cardCvv.current.value = c.number.length === 15 ? "1234" : "123";
+    setCvvLen(inputs.cardCvv.current.value.length);
+    setErrors({});
+    setFormError("");
+  };
   const total = payment?.amount_minor || 0;
 
   /* ---------------- Helpers ---------------- */
@@ -129,19 +145,29 @@ export default function CardPanel({ active, showSeq }) {
     const bad = FIELD_IDS[results.indexOf(false)];
     if (bad) { inputs[bad].current.focus(); setShake((n) => n + 1); return; }
 
-    const b = detectBrand(values().number.replace(/\D/g, ""));
+    const fullNumber = values().number.replace(/\D/g, "");
+    const b = detectBrand(fullNumber);
     // Card data is NEVER sent to Purpose Gateway. The card processor collects it on
     // its own PCI-compliant hosted page; this form only previews the card. We start a
     // provider attempt and redirect there (no card fields in the request).
     const cardProviders = methodInfo("card")?.providers ?? [];
     const provider = cardProviders.find((x) => x.available && x.code === b?.id) ?? cardProviders.find((x) => x.available);
+    // Demo card processor: only the published test cards are accepted, and only
+    // their last 4 digits are sent (they select the demo outcome).
+    const isDemo = !!provider?.demo;
+    if (isDemo && !testCardFor(fullNumber)) {
+      setErrors((e) => ({ ...e, cardNumber: { msg: "This demo accepts the test cards listed below only. Never enter a real card.", valid: false } }));
+      inputs.cardNumber.current.focus();
+      setShake((n) => n + 1);
+      return;
+    }
     setLoadingLabel("Opening secure card page…");
     setLoading(true);
     flip(false);
     setProcessing(true);
     try {
       if (!provider) throw new Error("Card payments are not available yet.");
-      await startAttempt(provider.code);
+      await startAttempt(provider.code, isDemo ? fullNumber.slice(-4) : undefined);
       return;
     } catch (err) {
       setFormError(err.message || "Payment failed. Please try again.");
@@ -232,6 +258,21 @@ export default function CardPanel({ active, showSeq }) {
       <PayButton type="submit" id="cardPayBtn" label={`Pay ${money(total)}`} loading={loading} loadingLabel={loadingLabel} shake={shake} />
       <p className="form-error" role="alert">{formError}</p>
       <p className="secure-note"><svg><use href="#i-lock" /></svg>Card details are tokenized by the payment processor. Your full card number and CVV never reach our servers.</p>
+      {cardDemo && (
+        <div className="test-cards">
+          <p className="test-cards__head"><b>Demo card processor:</b> use one of these test cards with any future expiry, any name and any CVV. Never enter a real card.</p>
+          <ul>
+            {TEST_CARDS.map((c) => (
+              <li key={c.number}>
+                <button type="button" className="test-card" onClick={() => fillTestCard(c)}>
+                  <span className="test-card__num">{c.display}</span>
+                  <span className={"test-card__out" + (c.ok ? " is-ok" : "")}>{c.outcome}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </form>
   );
 }

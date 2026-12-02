@@ -109,7 +109,8 @@ export async function cancelPayment(tx: TxRow, reason: "merchant" | "customer", 
 export async function verifyWithProvider(tx: TxRow): Promise<{ tx: TxRow; verified: boolean; detail: string }> {
   const attempt = must(await db().from("payment_attempts")
     .select("id, status, provider_payment_id, payment_providers(code)")
-    .eq("transaction_id", tx.id).order("created_at", { ascending: false }).limit(1).maybeSingle(), "load attempt");
+    .eq("transaction_id", tx.id).is("group_member_id", null) // group shares are verified by group.ts
+    .order("created_at", { ascending: false }).limit(1).maybeSingle(), "load attempt");
 
   if (!attempt) return { tx, verified: false, detail: "No payment attempt has been started on the checkout page yet." };
   if (["succeeded", "failed", "cancelled"].includes(attempt.status)) {

@@ -9,7 +9,7 @@ import { useLatest } from "../hooks/useLatest.js";
 import { useToast } from "./ToastContext.jsx";
 
 const CheckoutContext = createContext(null);
-const NO_SHOWS = { card: 0, mobile: 0 };
+const NO_SHOWS = { card: 0, mobile: 0, wallet: 0, group: 0 };
 // UI method keys → server payment method codes
 const SERVER_CODE = { card: "card", mobile: "mobile_banking", wallet: "wallet", group: "group" };
 export const OPEN_STATUSES = ["initiated", "pending", "requires_action"];
@@ -106,6 +106,20 @@ export function CheckoutProvider({ children }) {
     window.location.assign(redirect_url);
   }, [token]);
 
+  /** Group payment: split the order between friends (each pays a share with mobile banking). */
+  const createGroup = useCallback(async (organizerName, friends) => {
+    applySession(await checkoutApi.createGroup(token, organizerName, friends));
+  }, [token, applySession]);
+  const cancelGroup = useCallback(async () => {
+    applySession(await checkoutApi.cancelGroup(token));
+  }, [token, applySession]);
+
+  // A group in progress always shows its tracker (e.g. after a reload or a share payment).
+  const groupOpen = !!session?.group && isOpen;
+  useEffect(() => {
+    if (groupOpen && method !== "group") openDetails("group", { scroll: false });
+  }, [groupOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const returnToMerchant = useCallback((url) => {
     const target = url ?? live.current.session?.redirect_url;
     if (target) window.location.assign(target);
@@ -129,8 +143,10 @@ export function CheckoutProvider({ children }) {
     toast, payRef, token, phase, error, session, payment, merchant: session?.merchant ?? null, methods: session?.methods ?? [],
     isOpen, method, marked, view, step, showSeq, titleFocusSeq, success, celebrate, setCelebrate, busy,
     methodInfo, openDetails, chooseMethod, backToMethods, startAttempt, cancelPayment, returnToMerchant, reload: load,
+    group: session?.group ?? null, createGroup, cancelGroup,
   }), [toast, token, phase, error, session, payment, isOpen, method, marked, view, step, showSeq, titleFocusSeq, success,
-    celebrate, busy, methodInfo, openDetails, chooseMethod, backToMethods, startAttempt, cancelPayment, returnToMerchant, load]);
+    celebrate, busy, methodInfo, openDetails, chooseMethod, backToMethods, startAttempt, cancelPayment, returnToMerchant, load,
+    createGroup, cancelGroup]);
 
   return <CheckoutContext.Provider value={value}>{children}</CheckoutContext.Provider>;
 }

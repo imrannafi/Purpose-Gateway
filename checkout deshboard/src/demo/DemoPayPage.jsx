@@ -16,6 +16,11 @@ const OUTCOMES = [
   { value: "limit_exceeded", label: "Limit exceeded", hint: "Provider declines" },
 ];
 const REDIRECT_SECONDS = 4;
+const CARD_OUTCOME = {
+  approve: "Approved",
+  card_declined: "Declined by the issuing bank",
+  insufficient_funds: "Insufficient funds",
+};
 
 function useCountdown(iso) {
   const [now, setNow] = useState(Date.now());
@@ -98,20 +103,23 @@ export default function DemoPayPage() {
   }
 
   const p = data.provider;
+  const isCard = data.kind === "card";
+  const isWallet = data.kind === "wallet";
   return (
     <Shell provider={p}>
       <div className="dp-card">
         <div className="dp-head">
           <LogoTile provider={p} className="dp-head__logo" />
           <div>
-            <h1 className="dp-title">{p.name} payment <span className="dp-tag">Demo</span></h1>
-            <p className="dp-muted">Simulated by Purpose Gateway</p>
+            <h1 className="dp-title">{isCard ? `${p.name} card` : p.name} payment <span className="dp-tag">Demo</span></h1>
+            <p className="dp-muted">{isCard ? "Demo card processor · 3-D Secure" : "Simulated by Purpose Gateway"}</p>
           </div>
         </div>
 
         <dl className="dp-rows">
           <div><dt>Merchant</dt><dd>{data.merchant_name}</dd></div>
-          {data.payer_masked && <div><dt>Account</dt><dd>{data.payer_masked}</dd></div>}
+          {data.payer_masked && <div><dt>{isCard ? "Card" : isWallet ? "Wallet" : "Account"}</dt><dd>{data.payer_masked}</dd></div>}
+          {isWallet && data.wallet_balance_minor != null && <div><dt>Demo balance</dt><dd>{money(data.wallet_balance_minor)}</dd></div>}
           <div><dt>Amount</dt><dd className="dp-amount">{money(data.amount_minor)}</dd></div>
         </dl>
 
@@ -120,8 +128,8 @@ export default function DemoPayPage() {
             <div className="dp-sms" aria-live="polite">
               <span className="dp-sms__icon"><svg><use href="#i-phone" /></svg></span>
               <div>
-                <small>Demo SMS (shown here instead of being sent to a phone)</small>
-                <p>Your {p.name} verification code is <b className="dp-code">{data.demo_otp}</b></p>
+                <small>{isCard ? "Demo 3-D Secure code from your bank" : "Demo SMS"} (shown here instead of being sent to a phone)</small>
+                <p>Your {isCard ? "card" : p.name} verification code is <b className="dp-code">{data.demo_otp}</b></p>
               </div>
               <button type="button" className="btn-sm" onClick={() => { setOtp(data.demo_otp); setFormError(""); }}>Use code</button>
             </div>
@@ -134,6 +142,11 @@ export default function DemoPayPage() {
             />
             <p className="dp-muted dp-small">{data.otp_attempts_left} attempt{data.otp_attempts_left === 1 ? "" : "s"} left · session ends in {remaining}</p>
 
+            {isCard ? (
+              <p className="dp-card-outcome">
+                Test card outcome: <b className={data.card_scenario === "approve" ? "is-ok" : "is-fail"}>{CARD_OUTCOME[data.card_scenario] ?? "Approved"}</b>
+              </p>
+            ) : (
             <fieldset className="dp-outcomes">
               <legend className="dp-label">Demo outcome</legend>
               {OUTCOMES.map((o) => (
@@ -143,6 +156,7 @@ export default function DemoPayPage() {
                 </label>
               ))}
             </fieldset>
+            )}
 
             <p className="form-error" role="alert">{formError}</p>
             <div className="dp-actions">
