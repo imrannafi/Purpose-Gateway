@@ -41,7 +41,7 @@ its own orders table in `api/webhook.js`.
    create (roll) a **test** key pair and copy the secret key (`sk_test_…`). It is
    shown only once.
 2. **Deploy on Vercel:** Add New → Project → import this repository → set **Root
-   Directory** to `Demo Store` (framework preset: Vite). Add these environment variables:
+   Directory** to `demo-store` (no spaces: Vercel function names are built from the path) (framework preset: Vite). Add these environment variables:
 
    | Variable | Value |
    |---|---|
@@ -55,7 +55,7 @@ its own orders table in `api/webhook.js`.
 ## Run locally
 
 ```bash
-cd "Demo Store"
+cd demo-store
 npm install
 cp .env.example .env.local   # fill in the values
 npm run dev                  # http://localhost:5180
