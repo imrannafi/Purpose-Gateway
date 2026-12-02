@@ -1,37 +1,27 @@
-/* Mobile banking: provider → account number → confirm amount → provider-hosted
-   authorization (OTP + PIN happen on the provider's page) → verification.
-   We never collect OTP or PIN in this app. */
+/* Mobile banking: provider → account number → confirm amount → the provider's
+   own secure page (OTP + PIN are entered there, never in this app). When the
+   customer comes back, the server verifies the result with the provider. */
 import { useEffect, useRef, useState } from "react";
 import { useCheckout } from "../../../context/CheckoutContext.jsx";
-import { bdDigits, cx, displayPhone, formatBd, maskPhone, money } from "../../../lib/format.js";
-import { reducedMotion, wait } from "../../../lib/motion.js";
-import { useLatest } from "../../../hooks/useLatest.js";
-import { useModal } from "../../../hooks/useModal.js";
+import { bdDigits, cx, displayPhone, formatBd, money } from "../../../lib/format.js";
+import { reducedMotion } from "../../../lib/motion.js";
 import { useReplay } from "../../../hooks/useReplay.js";
 import Field, { fieldAria, fieldState } from "../../common/Field.jsx";
 import LogoTile from "../../common/LogoTile.jsx";
 import PayButton from "../../common/PayButton.jsx";
 import View from "../../common/View.jsx";
 import ProviderGrid from "./ProviderGrid.jsx";
-import ProviderModal from "./ProviderModal.jsx";
-import VerifyStatus from "./VerifyStatus.jsx";
 
 const SUBS = ["provider", "account", "confirm", "verify"];
 const SUB_LABELS = ["Provider", "Account", "Confirm", "Verify"];
-const PENDING_KEY = "pg_pending_mfs";
 
 export default function MobilePanel({ active, showSeq }) {
-  const { api, sessionRef, order, providers, provider, loaded, onPaid, resumePaymentId } = useCheckout();
+  const { payment, methodInfo, startAttempt } = useCheckout();
+  const providers = methodInfo("mobile")?.providers ?? [];
 
   const panelRef = useRef(null);
   const numberRef = useRef(null);
-  const approveRef = useRef(null);
-  const paymentRef = useRef(null);   // current mobile payment (requires_action)
-  const answeredRef = useRef(false);
-  const modal = useModal();
-
-  const [selected, setSelectedState] = useState(null); // provider code
-  const selectedRef = useRef(null);
+  const [selected, setSelected] = useState(null);
   const [sub, setSub] = useState("provider");
   const subRef = useRef("provider");
   const [subDir, setSubDir] = useState("forward");
@@ -41,21 +31,13 @@ export default function MobilePanel({ active, showSeq }) {
   const [connecting, setConnecting] = useState(false);
   const [shakeNext, setShakeNext] = useState(0);
   const [shakeProceed, setShakeProceed] = useState(0);
-  const [verify, setVerify] = useState(null);
-  const [modalData, setModalData] = useState(null);
 
   const panelEnter = useReplay(panelRef, "enter-forward", showSeq);
-  const live = useLatest({ providers, order });
+  const p = providers.find((x) => x.code === selected) ?? null;
+  const len = p?.account_number_length || 10;
+  const total = payment?.amount_minor || 0;
+  const accountDigits = (provider = p) => bdDigits(numberRef.current?.value, provider?.account_number_length || 10);
 
-  const setSelected = (code) => { selectedRef.current = code; setSelectedState(code); };
-  const current = () => live.current.providers.find((p) => p.code === selectedRef.current) || null;
-  const accountLen = (p = current()) => p?.account_number_length || 10;
-  const accountDigits = (p = current()) => bdDigits(numberRef.current?.value, accountLen(p));
-
-  const p = provider(selected);
-  const total = order?.total_minor || 0;
-
-  /* ---------------- Sub-step navigation ---------------- */
   const go = (name) => {
     const from = SUBS.indexOf(subRef.current);
     const to = SUBS.indexOf(name);
@@ -65,170 +47,65 @@ export default function MobilePanel({ active, showSeq }) {
     if (name === "account") setTimeout(() => numberRef.current?.focus({ preventScroll: true }), 60);
   };
 
-  /* ---------------- 1. Provider ---------------- */
+  // Re-opening the method keeps progress; a failed redirect returns to confirm.
+  useEffect(() => {
+    if (showSeq && subRef.current === "verify") go(selected ? "confirm" : "provider");
+  }, [showSeq]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const choose = (code) => {
+    const np = providers.find((x) => x.code === code);
+    if (!np?.available) return;
     setSelected(code);
-    const np = live.current.providers.find((x) => x.code === code);
     if (numberRef.current.value) { numberRef.current.value = formatBd(accountDigits(np)); validateNumber(np); }
     setTimeout(() => go("account"), reducedMotion() ? 0 : 320);
   };
 
-  /* ---------------- 2. Account ---------------- */
   const numberError = (np) => {
     const d = accountDigits(np);
-    const len = accountLen(np);
+    const n = np?.account_number_length || 10;
     if (!d) return "Account number is required.";
-    if (!new RegExp(`^1[3-9]\\d{${len - 2}}$`).test(d)) {
-      return len === 11
+    if (!new RegExp(`^1[3-9]\\d{${n - 2}}$`).test(d)) {
+      return n === 11
         ? `Enter your ${np.name} account number: mobile number + check digit (e.g. 1712-345678-9).`
-        : `Enter a valid ${len}-digit number (e.g. 1712-345678).`;
+        : `Enter a valid ${n}-digit number (e.g. 1712-345678).`;
     }
     return "";
   };
-  const validateNumber = (np = current()) => {
+  const validateNumber = (np = p) => {
     const m = numberError(np);
     setNumberErr(fieldState(m, numberRef.current.value));
     return !m;
   };
 
-  const onNumberInput = () => {
-    numberRef.current.value = formatBd(accountDigits());
-    if (numberErr?.msg) validateNumber();
-  };
-
-  const showConfirm = () => {
+  const onAccountSubmit = (e) => {
+    e.preventDefault();
+    if (!validateNumber()) { numberRef.current.focus(); setShakeNext((n) => n + 1); return; }
     setConfirmDigits(accountDigits());
     go("confirm");
   };
 
-  const onAccountSubmit = (e) => {
-    e.preventDefault();
-    if (!validateNumber()) { numberRef.current.focus(); setShakeNext((n) => n + 1); return; }
-    showConfirm();
-  };
-
-  /* ---------------- 4. Verify ---------------- */
-  const verifyItems = (stage, failAt) => {
-    const cp = current();
-    const labels = ["Payment request created", `Authorized on ${cp?.name || "provider"} (OTP & PIN)`, `Verifying with ${cp?.name || "provider"}`];
-    return labels.map((label, i) => ({ label, state: failAt === i ? "fail" : i < stage ? "done" : i === stage ? "active" : "todo" }));
-  };
-
-  const fail = (msg, at = 1) => {
-    paymentRef.current = null; // a declined/failed payment is finished; retry creates a new one
-    setVerify({ title: "Payment not completed", text: msg, state: "fail", items: verifyItems(at, at) });
-  };
-
-  const verifyPayment = async (paymentId) => {
-    const cp = current();
-    setVerify({ title: `Verifying with ${cp?.name || "provider"}…`, text: "Confirming the transaction with the provider.", state: "loading", items: verifyItems(2) });
-    try {
-      const result = await api.getPayment(paymentId);
-      if (result.status !== "succeeded") throw new Error(result.status === "cancelled" ? "The payment was cancelled. No money was taken." : "The provider didn't confirm this payment. No money was taken.");
-      setVerify({ title: "Payment verified", text: "", state: "done", items: verifyItems(3) });
-      sessionStorage.removeItem(PENDING_KEY);
-      await wait(reducedMotion() ? 0 : 650);
-      onPaid({ payment: result, method: "mobile", detail: `${cp?.name || "Mobile banking"} · ${maskPhone(accountDigits())}` });
-    } catch (err) {
-      sessionStorage.removeItem(PENDING_KEY);
-      fail(err.message, 2);
-    }
-  };
-
-  const authorize = async (approved) => {
-    const cp = current();
-    try {
-      await api.sandboxAuthorize(paymentRef.current.id, approved);
-    } catch (err) { return fail(err.message); }
-    if (!approved) return fail(`The payment was cancelled on ${cp.name}. No money was taken.`, 1);
-    await verifyPayment(paymentRef.current.id);
-  };
-
-  const openSandboxProvider = () => {
-    const cp = current();
-    setModalData({ provider: cp, masked: maskPhone(accountDigits()), amount: paymentRef.current.amount_minor });
-    answeredRef.current = false;
-    modal.open({
-      initialFocus: approveRef,
-      onClose: (reason) => authorize(answeredRef.current && reason === "approve"),
-    });
-  };
-  const onProviderAnswer = (approved) => {
-    answeredRef.current = true;
-    modal.close(approved ? "approve" : "decline");
-  };
-
-  /* ---------------- 3. Confirm → proceed ---------------- */
+  /** The server creates the provider payment and returns the provider's hosted page. */
   const proceed = async () => {
     setConfirmError("");
-    const cp = current();
-    const o = live.current.order;
     setConnecting(true);
-    let payment;
     try {
-      payment = await api.initiateMobilePayment({
-        checkout_session_id: sessionRef.current.id,
-        order_id: o.id,
-        provider_code: cp.code,
-        amount_minor: o.total_minor,
-        currency: o.currency,
-        details: { provider: cp.code, wallet_number: "+880" + accountDigits() },
-        return_url: location.href.split("?")[0] + `?session=${encodeURIComponent(sessionRef.current.id)}`,
-      });
+      go("verify");
+      await startAttempt(p.code, "+880" + confirmDigits);
     } catch (err) {
       setConnecting(false);
+      go("confirm");
       setConfirmError(err.message || "Couldn't reach the provider. Please try again.");
       setShakeProceed((n) => n + 1);
-      return;
     }
-    paymentRef.current = payment;
-    setConnecting(false);
-    go("verify");
-
-    if (payment.redirect_url) {
-      // Live: hand over to the provider's own secure page (OTP + PIN there).
-      sessionStorage.setItem(PENDING_KEY, JSON.stringify({ payment_id: payment.id, provider: cp.code, digits: accountDigits() }));
-      setVerify({ title: `Redirecting to ${cp.name}…`, text: "Complete the OTP and PIN steps on the provider's page.", state: "loading", items: verifyItems(1) });
-      setTimeout(() => location.assign(payment.redirect_url), 700);
-      return;
-    }
-
-    // Sandbox: simulated provider page.
-    setVerify({ title: `Waiting for ${cp.name} approval…`, text: "Approve the payment on the provider's page.", state: "loading", items: verifyItems(1) });
-    openSandboxProvider();
   };
-
-  /* Re-entering the method mid-flow keeps progress. After a failed attempt,
-     return to the confirm step (provider + number kept) instead of the error. */
-  useEffect(() => {
-    if (!showSeq) return;
-    if (subRef.current === "verify" && !paymentRef.current) {
-      if (selectedRef.current) showConfirm(); else go("provider");
-    }
-  }, [showSeq]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  /* Live mode: the provider redirected back with ?payment_id=… */
-  const resumed = useRef(false);
-  useEffect(() => {
-    if (!resumePaymentId || !loaded || resumed.current) return;
-    resumed.current = true;
-    let pending = {};
-    try { pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) || "{}"); } catch (_) { /* ignore */ }
-    if (pending.provider) setSelected(pending.provider);
-    if (pending.digits) numberRef.current.value = formatBd(pending.digits);
-    paymentRef.current = { id: resumePaymentId };
-    go("verify");
-    verifyPayment(resumePaymentId);
-  }, [resumePaymentId, loaded]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const subIndex = SUBS.indexOf(sub);
   const subtitle = {
     provider: "Choose your mobile banking provider",
     account: `Enter your ${p?.name || ""} account number`,
     confirm: "Review the payment before you approve it",
-    verify: `Secure verification with ${p?.name || "your provider"}`,
+    verify: `Redirecting to ${p?.name || "your provider"}…`,
   }[sub];
-  const len = accountLen(p);
 
   return (
     <div className={cx("panel", panelEnter)} data-panel="mobile" id="mobilePanel" hidden={!active} ref={panelRef}>
@@ -238,7 +115,7 @@ export default function MobilePanel({ active, showSeq }) {
           <h3>Mobile Banking</h3>
           <p id="mfsSubtitle">{subtitle}</p>
         </div>
-        <span className="mfs-count" id="mfsCount" hidden={sub !== "provider"}>{loaded ? `${providers.length} providers` : ""}</span>
+        <span className="mfs-count" id="mfsCount" hidden={sub !== "provider"}>{`${providers.length} providers`}</span>
       </div>
 
       <ol className="mini-steps" id="mfsSteps" aria-label="Mobile banking progress">
@@ -271,9 +148,10 @@ export default function MobilePanel({ active, showSeq }) {
               <span className="input__prefix">+880</span>
               <input
                 ref={numberRef} id="mfsNumber" name="mfsNumber" inputMode="tel" autoComplete="tel-national"
-                placeholder={!p ? "1XXX-XXXXXX" : len === 11 ? "1XXX-XXXXXX-X" : "1XXX-XXXXXX"}
-                maxLength={p ? len + 6 /* room for a pasted +880 prefix; reformatted on input */ : 12}
-                required onInput={onNumberInput}
+                placeholder={len === 11 ? "1XXX-XXXXXX-X" : "1XXX-XXXXXX"}
+                maxLength={len + 6 /* room for a pasted +880 prefix; reformatted on input */}
+                required
+                onInput={() => { numberRef.current.value = formatBd(accountDigits()); if (numberErr?.msg) validateNumber(); }}
                 onBlur={() => { if (numberRef.current.value) validateNumber(); }}
                 {...fieldAria("mfsNumber", numberErr)}
               />
@@ -286,7 +164,7 @@ export default function MobilePanel({ active, showSeq }) {
       {/* 3. Confirm amount */}
       <View active={sub === "confirm"} dir={subDir} className="sub" data-sub-view="confirm">
         <div className="confirm-card" id="mfsConfirm">
-          {p && order && (
+          {p && payment && (
             <>
               <div className="confirm-card__head">
                 <LogoTile provider={p} className="confirm-card__logo" />
@@ -294,9 +172,8 @@ export default function MobilePanel({ active, showSeq }) {
               </div>
               <dl className="confirm-card__rows">
                 <div><dt>Account</dt><dd>{displayPhone(confirmDigits)}</dd></div>
-                <div><dt>Order</dt><dd>{order.order_number}</dd></div>
+                {payment.order_id && <div><dt>Order</dt><dd>{payment.order_id}</dd></div>}
                 <div><dt>Amount</dt><dd>{money(total)}</dd></div>
-                <div><dt>Gateway fee</dt><dd className="is-free">Free</dd></div>
               </dl>
               <div className="confirm-card__total"><span>Total payable</span><strong>{money(total)}</strong></div>
             </>
@@ -308,7 +185,7 @@ export default function MobilePanel({ active, showSeq }) {
         </p>
         <PayButton
           id="mfsProceed"
-          label={p ? `Pay ${money(total)} with ${p.name}` : "Pay ৳ 0"}
+          label={p ? `Pay ${money(total)} with ${p.name}` : `Pay ${money(total)}`}
           loading={connecting}
           loadingLabel="Connecting…"
           shake={shakeProceed}
@@ -318,19 +195,18 @@ export default function MobilePanel({ active, showSeq }) {
         <p className="form-error" role="alert">{confirmError}</p>
       </View>
 
-      {/* 4. Verification */}
+      {/* 4. Hand-over to the provider */}
       <View active={sub === "verify"} dir={subDir} className="sub" data-sub-view="verify">
-        <VerifyStatus provider={p} status={verify} onRetry={showConfirm} />
+        <div className="verify">
+          <div className="verify__orb is-loading" id="verifyOrb">
+            <span className="verify__ring"></span>
+            <span className="verify__ring verify__ring--2"></span>
+            <span className="verify__logo" id="verifyLogo">{p && <LogoTile provider={p} className="verify__tile" />}</span>
+          </div>
+          <h4 id="verifyTitle">{`Opening ${p?.name ?? "your provider"}…`}</h4>
+          <p id="verifyText">Complete the OTP and PIN steps on the provider&apos;s page.</p>
+        </div>
       </View>
-
-      <ProviderModal
-        controller={modal}
-        provider={modalData?.provider}
-        maskedAccount={modalData?.masked}
-        amountMinor={modalData?.amount}
-        approveRef={approveRef}
-        onAnswer={onProviderAnswer}
-      />
     </div>
   );
 }

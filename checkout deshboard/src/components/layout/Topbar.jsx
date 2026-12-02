@@ -1,5 +1,4 @@
-import AccountMenu from "./AccountMenu.jsx";
-
+/* Customers pay as guests: no account menu on the hosted checkout. */
 export default function Topbar() {
   return (
     <header className="topbar">
@@ -27,8 +26,6 @@ export default function Topbar() {
             <span>Powered by Purpose Gateway</span>
           </div>
         </div>
-        <span className="topbar__divider topbar__divider--right" aria-hidden="true"></span>
-        <AccountMenu />
       </div>
     </header>
   );

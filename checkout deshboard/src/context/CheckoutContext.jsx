@@ -1,130 +1,136 @@
-/* Checkout state + controller: order, user, wallet, providers, current
-   method/view/step, group lock, and the actions that move between steps.
-   Replaces the original window.PG state and event bus. */
+/* Hosted checkout state: the payment session loaded from Purpose Gateway
+   (merchant, amount, methods, status), the current step/view, and the
+   actions a guest customer can take (choose a method, pay via the provider's
+   hosted page, cancel). Statuses always come from the server. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import api from "../api/api.js";
-import { METHOD_CODE, STEP_NAMES } from "../lib/constants.js";
+import checkoutApi, { isConfigured, isProviderReturn, tokenFromUrl } from "../api/api.js";
 import { reducedMotion } from "../lib/motion.js";
 import { useLatest } from "../hooks/useLatest.js";
 import { useToast } from "./ToastContext.jsx";
 
 const CheckoutContext = createContext(null);
-const NO_SHOWS = { card: 0, mobile: 0, wallet: 0, group: 0 };
+const NO_SHOWS = { card: 0, mobile: 0 };
+// UI method keys → server payment method codes
+const SERVER_CODE = { card: "card", mobile: "mobile_banking", wallet: "wallet", group: "group" };
+export const OPEN_STATUSES = ["initiated", "pending", "requires_action"];
+const POLL_MS = 5000;
 
 export function CheckoutProvider({ children }) {
   const toast = useToast();
-  const sessionRef = useRef(null);
   const payRef = useRef(null);
+  const token = useMemo(() => tokenFromUrl(), []);
 
-  const [loaded, setLoaded] = useState(false);
-  const [order, setOrder] = useState(null);
-  const [user, setUser] = useState(null);
-  const [wallet, setWallet] = useState(null);
-  const [providers, setProviders] = useState([]);
+  // phase: no_session | loading | verifying | ready | error
+  const [phase, setPhase] = useState(!isConfigured ? "error" : token ? "loading" : "no_session");
+  const [error, setError] = useState(!isConfigured ? { code: "not_configured", message: "Checkout is not configured." } : null);
+  const [session, setSession] = useState(null);
 
-  const [method, setMethod] = useState(null);       // method whose panel is shown
-  const [marked, setMarked] = useState(null);       // highlighted tile in step 1
+  const [method, setMethod] = useState(null);
+  const [marked, setMarked] = useState(null);
   const [view, setView] = useState({ name: "methods", dir: "forward" });
-  const [step, setStep] = useState(1);
-  const [groupLocked, setGroupLocked] = useState(false);
-  const [showSeq, setShowSeq] = useState(NO_SHOWS); // bumps each time a panel is opened
-  const [resetKey, setResetKey] = useState(0);      // remounts panels on restart
+  const [showSeq, setShowSeq] = useState(NO_SHOWS);
   const [titleFocusSeq, setTitleFocusSeq] = useState(0);
-  const [success, setSuccess] = useState(null);     // { payment, method, detail, seq }
+  const [success, setSuccess] = useState(null);
   const [celebrate, setCelebrate] = useState(false);
-  const [resumePaymentId, setResumePaymentId] = useState(null);
+  const [busy, setBusy] = useState(false);
 
-  const live = useLatest({ groupLocked });
+  const live = useLatest({ session });
+  const payment = session?.payment ?? null;
+  const isOpen = !!payment && OPEN_STATUSES.includes(payment.status);
+  const step = !payment ? 1 : payment.status === "succeeded" ? 3 : view.name === "details" ? 2 : 1;
 
-  // Keep the session's current_step in sync with the stepper.
-  useEffect(() => {
-    const s = sessionRef.current;
-    const stepName = STEP_NAMES[step];
-    if (s && s.current_step !== stepName) {
-      s.current_step = stepName;
-      api.updateSession(s.id, { current_step: stepName });
+  const applySession = useCallback((s) => {
+    const prev = live.current.session?.payment?.status;
+    setSession(s);
+    setPhase("ready");
+    if (s.payment.status === "succeeded" && prev !== "succeeded") setSuccess({ seq: Date.now() });
+  }, [live]);
+
+  const load = useCallback(async ({ verify = false } = {}) => {
+    try {
+      const s = verify ? await checkoutApi.verifyReturn(token) : await checkoutApi.getSession(token);
+      applySession(s);
+      return s;
+    } catch (e) {
+      if (!live.current.session) { setError({ code: e.code, message: e.message }); setPhase("error"); }
+      return null;
     }
-  }, [step, loaded]);
+  }, [token, applySession, live]);
 
-  const provider = useCallback((code) => providers.find((p) => p.code === code) || null, [providers]);
-
-  const openDetails = useCallback((m, { scroll = true } = {}) => {
-    if (live.current.groupLocked && m !== "group") { toast("Cancel the group requests first to use another method."); m = "group"; }
-    setMethod(m);
-    setMarked(m);
-    api.updateSession(sessionRef.current.id, { selected_method_code: METHOD_CODE[m] });
-    setShowSeq((s) => ({ ...s, [m]: s[m] + 1 }));
-    setView((v) => (v.name === "details" ? v : { name: "details", dir: "forward" }));
-    setStep(2);
-    if (scroll && window.innerWidth <= 1100) payRef.current?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
-  }, [live, toast]);
-
-  const chooseMethod = useCallback((m) => {
-    if (!METHOD_CODE[m]) return;
-    setMarked(m);
-    // Brief pause so the selection animation registers before moving on.
-    setTimeout(() => openDetails(m), reducedMotion() ? 0 : 380);
-  }, [openDetails]);
-
-  const backToMethods = useCallback(() => {
-    if (live.current.groupLocked) { toast("Cancel the group requests first to change method."); return; }
-    setView((v) => (v.name === "methods" ? v : { name: "methods", dir: "back" }));
-    setStep(1);
-    setTitleFocusSeq((n) => n + 1);
-  }, [live, toast]);
-
-  const restart = useCallback(() => {
-    setResetKey((k) => k + 1);
-    setShowSeq(NO_SHOWS);
-    // The last panel stays selected inside the (now hidden) details view, as in the original.
-    setMarked(null);
-    setGroupLocked(false);
-    setView((v) => (v.name === "methods" ? v : { name: "methods", dir: "back" }));
-    setStep(1);
-    api.getWallet().then(setWallet).catch(() => {});
-  }, []);
-
-  const onPaid = useCallback((payload) => {
-    setSuccess({ ...payload, seq: Date.now() });
-    setStep(3);
-  }, []);
-
-  // Init: load the checkout session, then resume where the customer was.
+  // Initial load; coming back from a provider triggers server-side verification.
   const started = useRef(false);
   useEffect(() => {
-    if (started.current) return;
+    if (!token || !isConfigured || started.current) return;
     started.current = true;
-    (async () => {
-      const params = new URLSearchParams(location.search);
-      const data = await api.getCheckout(params.get("session") || "cs_7Hk2pQ9xLm");
-      sessionRef.current = data.session;
-      setOrder(data.order);
-      setUser(data.user);
-      setWallet(data.wallet || null);
-      setProviders((data.payment_providers || [])
-        .filter((p) => p.method_code === "mobile_banking" && p.is_active !== false)
-        .sort((a, b) => a.sort_order - b.sort_order));
-      setLoaded(true);
+    if (isProviderReturn()) {
+      setPhase("verifying");
+      load({ verify: true }).finally(() => window.history.replaceState(null, "", window.location.pathname));
+    } else {
+      load();
+    }
+  }, [token, load]);
 
-      // Returning from a provider's hosted page (live mode): ?payment_id=…
-      const returning = params.get("payment_id");
-      if (returning) { setResumePaymentId(returning); openDetails("mobile", { scroll: false }); return; }
+  // Keep the status fresh while the payment is open (merchant cancel, expiry, provider result).
+  useEffect(() => {
+    if (!isOpen) return;
+    const id = setInterval(() => { if (document.visibilityState === "visible") load(); }, POLL_MS);
+    return () => clearInterval(id);
+  }, [isOpen, load]);
 
-      // Resume step 2 if the session says the customer was already there.
-      const uiMethod = Object.keys(METHOD_CODE).find((k) => METHOD_CODE[k] === data.session.selected_method_code);
-      if (data.session.current_step === "payment_details" && uiMethod) openDetails(uiMethod, { scroll: false });
-      else setStep(1);
-    })();
-  }, [openDetails]);
+  /** Server availability for a UI method key ("card" | "mobile" | "wallet" | "group"). */
+  const methodInfo = useCallback((key) => session?.methods?.find((m) => m.code === SERVER_CODE[key]) ?? null, [session]);
+
+  const openDetails = useCallback((m, { scroll = true } = {}) => {
+    if (!methodInfo(m)?.available) return;
+    setMethod(m);
+    setMarked(m);
+    setShowSeq((s) => ({ ...s, [m]: s[m] + 1 }));
+    setView((v) => (v.name === "details" ? v : { name: "details", dir: "forward" }));
+    if (scroll && window.innerWidth <= 1100) payRef.current?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+  }, [methodInfo]);
+
+  const chooseMethod = useCallback((m) => {
+    if (!methodInfo(m)?.available) return;
+    setMarked(m);
+    setTimeout(() => openDetails(m), reducedMotion() ? 0 : 380);
+  }, [methodInfo, openDetails]);
+
+  const backToMethods = useCallback(() => {
+    setView((v) => (v.name === "methods" ? v : { name: "methods", dir: "back" }));
+    setTitleFocusSeq((n) => n + 1);
+  }, []);
+
+  /** Start paying with a provider: the server creates the attempt and returns the provider's page. */
+  const startAttempt = useCallback(async (providerCode, payerAccount) => {
+    const { redirect_url } = await checkoutApi.startAttempt(token, providerCode, payerAccount);
+    window.location.assign(redirect_url);
+  }, [token]);
+
+  const returnToMerchant = useCallback((url) => {
+    const target = url ?? live.current.session?.redirect_url;
+    if (target) window.location.assign(target);
+  }, [live]);
+
+  const cancelPayment = useCallback(async () => {
+    setBusy(true);
+    try {
+      const s = await checkoutApi.cancel(token);
+      applySession(s);
+      toast("Payment cancelled. Returning you to the merchant…");
+      setTimeout(() => returnToMerchant(s.redirect_url), 1400);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }, [token, applySession, toast, returnToMerchant]);
 
   const value = useMemo(() => ({
-    api, toast, sessionRef, payRef,
-    loaded, order, setOrder, user, wallet, setWallet, providers, provider,
-    method, marked, view, step, groupLocked, setGroupLocked,
-    showSeq, resetKey, titleFocusSeq, success, celebrate, setCelebrate, resumePaymentId,
-    openDetails, chooseMethod, backToMethods, restart, onPaid,
-  }), [toast, loaded, order, user, wallet, providers, provider, method, marked, view, step, groupLocked,
-    showSeq, resetKey, titleFocusSeq, success, celebrate, resumePaymentId, openDetails, chooseMethod, backToMethods, restart, onPaid]);
+    toast, payRef, token, phase, error, session, payment, merchant: session?.merchant ?? null, methods: session?.methods ?? [],
+    isOpen, method, marked, view, step, showSeq, titleFocusSeq, success, celebrate, setCelebrate, busy,
+    methodInfo, openDetails, chooseMethod, backToMethods, startAttempt, cancelPayment, returnToMerchant, reload: load,
+  }), [toast, token, phase, error, session, payment, isOpen, method, marked, view, step, showSeq, titleFocusSeq, success,
+    celebrate, busy, methodInfo, openDetails, chooseMethod, backToMethods, startAttempt, cancelPayment, returnToMerchant, load]);
 
   return <CheckoutContext.Provider value={value}>{children}</CheckoutContext.Provider>;
 }
