@@ -126,6 +126,13 @@ export default function MobilePanel({ active, showSeq }) {
         ))}
       </ol>
 
+      {payment?.last_error && sub === "provider" && (
+        <p className="attempt-error" role="alert">
+          <svg><use href="#i-alert" /></svg>
+          <span><b>Your last attempt didn&apos;t go through.</b> {payment.last_error} No money was taken; choose a provider to try again.</span>
+        </p>
+      )}
+
       {/* 1. Provider */}
       <View active={sub === "provider"} dir={subDir} className="sub" data-sub-view="provider">
         <ProviderGrid providers={providers} selected={selected} onChoose={choose} />
@@ -181,7 +188,9 @@ export default function MobilePanel({ active, showSeq }) {
         </div>
         <p className="hint">
           <svg><use href="#i-shield-o" /></svg>
-          <span>You&apos;ll be taken to <b data-mfs-name>{p ? p.name : "your provider"}</b>&apos;s secure page to enter the OTP sent to your phone and your PIN. Purpose Gateway never sees or stores them.</span>
+          {p?.demo
+            ? <span>You&apos;ll be taken to the <b data-mfs-name>{p.name}</b> <b>demo simulator</b>, which stands in for the provider&apos;s page in this showcase. It shows a demo verification code. Never enter a real PIN or OTP.</span>
+            : <span>You&apos;ll be taken to <b data-mfs-name>{p ? p.name : "your provider"}</b>&apos;s secure page to enter the OTP sent to your phone and your PIN. Purpose Gateway never sees or stores them.</span>}
         </p>
         <PayButton
           id="mfsProceed"
@@ -204,7 +213,7 @@ export default function MobilePanel({ active, showSeq }) {
             <span className="verify__logo" id="verifyLogo">{p && <LogoTile provider={p} className="verify__tile" />}</span>
           </div>
           <h4 id="verifyTitle">{`Opening ${p?.name ?? "your provider"}…`}</h4>
-          <p id="verifyText">Complete the OTP and PIN steps on the provider&apos;s page.</p>
+          <p id="verifyText">{p?.demo ? "Complete the payment on the demo simulator." : "Complete the OTP and PIN steps on the provider's page."}</p>
         </div>
       </View>
     </div>

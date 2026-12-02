@@ -59,3 +59,41 @@ const checkoutApi = {
 };
 
 export default checkoutApi;
+
+/* ------------------------------------------------------------------ */
+/* Demo provider simulator (university showcase): /demo-pay/<dpay_id>  */
+/* Stands in for a mobile-banking provider's hosted page.             */
+/* ------------------------------------------------------------------ */
+const DEMO_BASE = `${SUPABASE_URL}/functions/v1/demo-provider`;
+
+async function demoCall(path, { method = "GET", body } = {}) {
+  let res;
+  try {
+    res = await fetch(DEMO_BASE + path, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new CheckoutError("We couldn't reach the demo provider. Check your connection and try again.", "network_error", 0);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new CheckoutError(data?.error?.message || "Something went wrong. Please try again.", data?.error?.code || "error", res.status);
+    err.details = data?.error?.details;
+    throw err;
+  }
+  return data;
+}
+
+/** Demo payment id from /demo-pay/<id>, or null. */
+export function demoIdFromUrl() {
+  const m = window.location.pathname.match(/^\/demo-pay\/(dpay_[0-9A-Za-z]{32})\/?$/);
+  return m ? m[1] : null;
+}
+
+export const demoProviderApi = {
+  get: (id) => demoCall(`/payments/${id}`),
+  authorize: (id, otp, simulate) => demoCall(`/payments/${id}/authorize`, { method: "POST", body: { otp, simulate } }),
+  cancel: (id) => demoCall(`/payments/${id}/cancel`, { method: "POST" }),
+};
