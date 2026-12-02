@@ -23,8 +23,9 @@ export async function POST(request) {
 
   const origin = siteOrigin(request);
   const orderId = `NB-${Date.now().toString(36).toUpperCase()}-${randomBytes(2).toString("hex").toUpperCase()}`;
-  // The gateway only calls public https webhook URLs, so skip it for local development.
-  const webhookUrl = origin.startsWith("https://") ? `${origin}/api/webhook` : undefined;
+  // Ask for webhooks only when they can be verified (PG_WEBHOOK_SECRET set) and
+  // reached (the gateway only calls public https URLs, so not in local development).
+  const webhookUrl = origin.startsWith("https://") && process.env.PG_WEBHOOK_SECRET ? `${origin}/api/webhook` : undefined;
 
   try {
     const result = await gateway("/v1/payments/create", {
