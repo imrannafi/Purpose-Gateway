@@ -1,0 +1,54 @@
+// POST /api/checkout  { cart: [{ id, quantity }], customer: { name, email, phone } }
+// Prices the cart on the server, creates a Purpose Gateway payment and returns
+// the hosted checkout_url the browser should redirect to.
+import { randomBytes } from "node:crypto";
+import { priceCart, STORE_NAME } from "./_lib/catalog.js";
+import { gateway } from "./_lib/gateway.js";
+import { fail, json, siteOrigin } from "./_lib/http.js";
+
+export async function POST(request) {
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Invalid request." }, 400); }
+
+  let priced;
+  try { priced = priceCart(body?.cart); } catch (e) { return json({ error: e.message }, 422); }
+
+  const c = body?.customer ?? {};
+  const customer = {
+    name: String(c.name ?? "").trim().slice(0, 120) || undefined,
+    email: String(c.email ?? "").trim().slice(0, 254) || undefined,
+    phone: String(c.phone ?? "").replace(/[\s-]/g, "").slice(0, 20) || undefined,
+  };
+  if (!customer.name) return json({ error: "Please enter your name." }, 422);
+
+  const origin = siteOrigin(request);
+  const orderId = `NB-${Date.now().toString(36).toUpperCase()}-${randomBytes(2).toString("hex").toUpperCase()}`;
+  // The gateway only calls public https webhook URLs, so skip it for local development.
+  const webhookUrl = origin.startsWith("https://") ? `${origin}/api/webhook` : undefined;
+
+  try {
+    const result = await gateway("/v1/payments/create", {
+      method: "POST",
+      idempotencyKey: `order-${orderId}`,
+      body: {
+        amount: priced.total,
+        currency: "BDT",
+        order_id: orderId,
+        description: `${STORE_NAME} order ${orderId}`,
+        success_url: `${origin}/order/success`,
+        cancel_url: `${origin}/order/cancel`,
+        webhook_url: webhookUrl,
+        customer,
+        items: [
+          ...priced.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit_amount: l.unit_amount })),
+          { name: "Delivery", quantity: 1, unit_amount: priced.delivery },
+        ],
+        metadata: { store: "nokshi-bazaar", cart: priced.lines.map((l) => `${l.id}x${l.quantity}`).join(",").slice(0, 500) },
+        expires_in_minutes: 30,
+      },
+    });
+    return json({ order_id: orderId, payment_id: result.payment_id, checkout_url: result.checkout_url });
+  } catch (e) {
+    return fail(e);
+  }
+}
