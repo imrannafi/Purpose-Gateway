@@ -16,10 +16,12 @@ npm run preview    # serve the production build locally
 ```
 index.html                     Vite entry: fonts, pre-paint theme script, #root
 src/
-  main.jsx                     Mounts <App /> inside <AppProvider />
+  main.jsx                     Mounts <App /> inside <AuthGate> and <AppProvider />
   App.jsx                      App shell, hash routing, boot sequence, global listeners
   styles/styles.css            Design tokens, components, light/dark themes, responsive breakpoints
-  services/dataService.js      Data service: the ONLY data source for the UI (mock now, API later)
+  services/supabase.js         Supabase client (URL + publishable key, overridable via .env)
+  services/dataService.js      Live data layer over Supabase: the ONLY data source for the UI
+  components/auth/AuthGate.jsx Sign-in; renders the app only for active rows in public.admin_users
   context/AppContext.jsx       Shared state: toast, theme, display settings, dashboard range,
                                admin identity, menus, mobile drawer, dashboard refresh signals
   state/sessionState.js        Module filters / open dialogs remembered for the session
@@ -34,7 +36,7 @@ src/
     *.jsx                      One component per module (merchants, providers, routing, finance,
                                reconciliation, refunds, transactions, risk, monitor, admin users,
                                security center, alerts, profile, settings)
-database/                      Database architecture (not connected yet), see database/README.md
+database/                      Original schema design notes (the live schema is in ../supabase)
 legacy-static/                 The original plain HTML/CSS/JS version, kept for reference
 ```
 
@@ -50,10 +52,31 @@ legacy-static/                 The original plain HTML/CSS/JS version, kept for 
 - Hash routing (`#merchants`, `#providers`, …) for all sidebar modules
 - Accessible: semantic landmarks, focus rings, ARIA on menus, `prefers-reduced-motion` respected
 
-## Connecting the database (Phase 2)
+## Data
 
-1. Apply `database/schema.sql` and `database/seed.sql` to PostgreSQL 15+.
-2. Implement the endpoints in `database/API_CONTRACT.md`.
-3. In `src/services/dataService.js`, set `USE_MOCK = false` and set `API_BASE`.
+The dashboard is connected to the shared Purpose Gateway Supabase database (the same one used by the
+Merchant, Developer and Checkout dashboards). Platform admins see every merchant and both environments;
+access is enforced by row-level security (`private.is_admin()`).
 
-The full plan is in [database/README.md](database/README.md).
+**First admin.** Sign up through any dashboard, then run once in the Supabase SQL editor:
+
+```sql
+insert into public.admin_users (profile_id, role_id, status)
+select p.id, r.id, 'active' from public.profiles p, public.roles r
+where p.email = 'you@example.com' and r.name = 'super_admin';
+```
+
+Further admins are added from **Admin User & Role Management** (the person needs an account first).
+
+Notes:
+- Settings that have no dedicated table (routing failover, merchant limits, reconciliation batches,
+  alert preferences, admin access restrictions) are stored in `system_settings`.
+- Provider credentials are never sent to the browser; they are managed server-side.
+- Server CPU/memory metrics are not collected, so System Monitor shows service health, API latency,
+  webhook deliveries and payment attempts instead.
+- Risk signals (repeated failures, duplicate payments, unusual amounts/frequency) are scanned in the
+  browser while an admin has the dashboard open, and saved to `risk_alerts`.
+- Dashboard widgets refresh live (Supabase Realtime) when payments, refunds, merchants or webhook
+  deliveries change.
+
+Optional `.env`: `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.

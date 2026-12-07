@@ -128,7 +128,7 @@ function SmartRoutingView({ data, onSaved }) {
     <>
       <header className="provider-page-head routing-page-head">
         <div><p className="merchant-eyebrow">PAYMENT OPERATIONS</p><h1>Smart Routing Management</h1><p>Set provider priorities and rules, manage failover, and monitor routing performance.</p></div>
-        <span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample decisions and metrics</span>
+        <span className="merchant-demo-note"><Icon name="alert" /> Live data · last 30 days</span>
       </header>
       <div className="merchant-summary routing-summary">
         <SummaryCard icon="route" color="blue" label="Routed transactions" value={nfIN.format(analytics.routedTransactions)} />
@@ -176,10 +176,10 @@ function SmartRoutingView({ data, onSaved }) {
               : <EmptyRow colSpan={3}>Enable a provider to configure its limits.</EmptyRow>}
           </tbody></table></div>
         </section>
-        <div className="routing-save-bar"><span>Changes apply to demo routing configuration only.</span><button type="submit" className="merchant-btn merchant-btn--primary">Save routing configuration</button></div>
+        <div className="routing-save-bar"><span>Saved to routing rules, provider limits and platform settings.</span><button type="submit" className="merchant-btn merchant-btn--primary">Save routing configuration</button></div>
       </form>
       <section className="card routing-analytics-panel">
-        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--green" />Routing performance analytics</h2><p className="card__sub">Sample platform routing outcomes and recent provider decisions.</p></div></header>
+        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--green" />Routing performance analytics</h2><p className="card__sub">Routing outcomes from the last 30 days of transactions and recent provider decisions.</p></div></header>
         <div className="routing-analytics-grid">
           <article><span>Primary provider selections</span><strong>{nfIN.format(analytics.primarySelections)}</strong></article>
           <article><span>Failover success rate</span><strong>{Number(analytics.failoverSuccessRate).toFixed(1)}%</strong></article>

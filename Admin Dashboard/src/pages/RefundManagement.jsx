@@ -165,7 +165,7 @@ export default function RefundManagement() {
     <>
       <header className="provider-page-head refund-page-head">
         <div><p className="merchant-eyebrow">PAYMENT OPERATIONS</p><h1>Refund &amp; Dispute Management</h1><p>Review refund requests, monitor provider processing, investigate disputes, and maintain an auditable history.</p></div>
-        <span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample requests</span>
+        <span className="merchant-demo-note"><Icon name="alert" /> Live data · refunds from all merchants</span>
       </header>
       <div className="merchant-summary refund-summary">
         <SummaryCard icon="clipboard" color="blue" label="Refund requests" value={nfIN.format(stats.total)} />

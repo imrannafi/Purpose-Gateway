@@ -133,16 +133,23 @@ export function PortalProvider({ children }) {
   }, [openView]);
 
   /* ---------- keys & code ---------- */
-  const currentKey = useCallback(() => (keys || []).find((k) => k.environment === (sandbox ? "test" : "live")), [keys, sandbox]);
+  // The REST API authenticates with the secret key of the active environment.
+  const currentKey = useCallback(() => {
+    const envKeys = (keys || []).filter((k) => k.environment === (sandbox ? "test" : "live"));
+    return envKeys.find((k) => k.key_type === "secret") || envKeys[0];
+  }, [keys, sandbox]);
 
+  /* {{KEY}} → masked prefix on screen; the full secret is copied only when it was
+     generated in this session (secret keys are shown once), otherwise a placeholder. */
   const fillKey = useCallback((src, reveal) => {
     const k = currentKey();
-    return src.replace(/\{\{KEY\}\}/g, k ? (reveal ? k.mock_token : k.key_prefix + "•••") : "YOUR_API_KEY");
-  }, [currentKey]);
+    const placeholder = sandbox ? "YOUR_TEST_SECRET_KEY" : "YOUR_LIVE_SECRET_KEY";
+    return src.replace(/\{\{KEY\}\}/g, !k ? placeholder : reveal ? (k.token || placeholder) : k.key_prefix + "•••");
+  }, [currentKey, sandbox]);
 
   const toggleSandbox = useCallback((on) => {
     setSandbox(on);
-    api.updatePreferences({ sandbox_mode: on });
+    api.updatePreferences({ sandbox_mode: on }).catch(() => toast("Couldn't save Sandbox Mode to your profile", "error"));
     toast(on ? "Sandbox mode on — requests use your test key" : "Sandbox mode off — samples now use your live key");
   }, [toast]);
 
@@ -159,10 +166,11 @@ export function PortalProvider({ children }) {
     let alive = true;
     const guard = (fn) => (v) => { if (alive) fn(v); };
 
-    api.getCurrentUser().then(guard(setUser));
-    api.getNotifications().then(guard(setNotifications));
-    api.getOnboarding().then(guard((s) => setSteps(s)));
-    api.getServiceStatus().then(guard(setStatus));
+    const warn = (what) => (err) => { console.error(err); if (alive) toast("Couldn't load " + what, "error"); };
+    api.getCurrentUser().then(guard(setUser)).catch(warn("your profile"));
+    api.getNotifications().then(guard(setNotifications)).catch((err) => { console.error(err); if (alive) setNotifications([]); });
+    api.getOnboarding().then(guard((s) => setSteps(s))).catch(warn("onboarding progress"));
+    api.getServiceStatus().then(guard(setStatus)).catch((err) => { console.error(err); if (alive) setStatus({ services: [], uptime_30d: null }); });
 
     const loaded = Promise.all([api.getPreferences(), api.getApiKeys(), api.getCodeSamples()]).then(guard((res) => {
       setSandbox(!!res[0].sandbox_mode);
@@ -171,15 +179,19 @@ export function PortalProvider({ children }) {
       setLang(res[0].default_code_language || "curl");
       if (res[0].default_usage_range) setRange(res[0].default_usage_range);
       setReady(true);
-    })).catch(() => { if (alive) toast("Failed to load dashboard data", "error"); });
+    })).catch((err) => { console.error(err); if (alive) toast("Failed to load dashboard data", "error"); });
 
-    loaded.then(api.getSession).then(guard((s) => {
-      if (s && !s.signed_in) openView("signedout");
-      else routeHash();
-    }));
+    loaded.then(() => { if (alive) routeHash(); });
+
+    // Live updates: new notifications and webhook endpoint changes refresh the bell.
+    let timer = null;
+    const unsubscribe = api.subscribe(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { api.getNotifications().then(guard(setNotifications)).catch(() => {}); }, 600);
+    });
 
     window.addEventListener("hashchange", routeHash);
-    return () => { alive = false; window.removeEventListener("hashchange", routeHash); };
+    return () => { alive = false; clearTimeout(timer); unsubscribe(); window.removeEventListener("hashchange", routeHash); };
   }, [toast, setSteps, openView, routeHash]);
 
   /* ---------- global keys: Escape closes popovers and the drawer ---------- */

@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import App from "./App";
+import AuthGate from "./components/auth/AuthGate";
 import "./styles/styles.css";
 
 const root = createRoot(document.getElementById("root"));
@@ -11,7 +12,9 @@ const root = createRoot(document.getElementById("root"));
 flushSync(() => {
   root.render(
     <StrictMode>
-      <App />
+      <AuthGate>
+        <App />
+      </AuthGate>
     </StrictMode>
   );
 });

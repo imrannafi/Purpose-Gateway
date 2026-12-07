@@ -1,1582 +1,2206 @@
-/* eslint-disable */
 /* =========================================================
-   Purpose Gateway — Data Service (mock layer)
+   Purpose Gateway — Admin data service (live, Supabase)
    ---------------------------------------------------------
-   This is the ONLY file the UI reads data from. Every method
-   is async and returns plain objects shaped like the API DTOs
-   documented in database/API_CONTRACT.md.
+   The ONLY module the admin UI reads data from. Every method is
+   async and returns plain objects in the DTO shapes the pages
+   were built against. Data comes from the shared Supabase
+   database used by the Checkout, Merchant and Developer
+   dashboards; row-level security limits it to active platform
+   admins (public.admin_users).
 
-   Phase 2 (database integration): set `USE_MOCK = false` and
-   point `API_BASE` at the backend. Each method already names
-   the REST endpoint it maps to, so no UI code needs to change.
+   Money: the database stores minor units (poisha); the admin UI
+   shows whole BDT, so values are divided by 100 on the way out
+   and multiplied by 100 on the way in.
+
+   Admin-only configuration with no dedicated table (merchant
+   limits, admin access restrictions, alert preferences,
+   reconciliation batches) is kept in public.system_settings.
    ========================================================= */
+import { supabase } from './supabase.js';
+import { registerRoutingProviders } from '../lib/labels.js';
 
-  const USE_MOCK = true;
-  const API_BASE = '/api/v1';
-  const MOCK_LATENCY = 250; // ms, simulates network so loading states are exercised
+/* ---------- small helpers ---------- */
 
-  /* ---------- helpers ---------- */
-  const delay = (v) => new Promise((r) => setTimeout(() => r(structuredCloneSafe(v)), MOCK_LATENCY));
-  function structuredCloneSafe(v) { return JSON.parse(JSON.stringify(v)); }
-  function isValidIPv4Range(value) {
-    const [address, prefix] = String(value).split('/');
-    const octets = address.split('.');
-    return octets.length === 4
-      && octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
-      && (prefix === undefined || (/^\d{1,2}$/.test(prefix) && Number(prefix) <= 32));
+const DAY = 86400000;
+const DHAKA_OFFSET = 6 * 3600000;
+const PAID = ['succeeded', 'authorized', 'refunded', 'partially_refunded'];
+const FAILED = ['failed', 'cancelled', 'chargeback'];
+const OPEN = ['initiated', 'pending', 'requires_action', 'processing'];
+const UI_TO_DB_STATUS = {
+  successful: ['succeeded', 'authorized'],
+  failed: ['failed', 'cancelled', 'chargeback'],
+  pending: ['initiated', 'pending', 'requires_action'],
+  processing: ['processing'],
+  refunded: ['refunded', 'partially_refunded'],
+};
+const METHOD_TYPE = { mobile_banking: 'mfs', card: 'card', wallet: 'wallet', bank_transfer: 'bank', group: 'group' };
+const TYPE_METHOD = { mfs: 'mobile_banking', card: 'card', wallet: 'wallet', bank: 'bank_transfer', group: 'group' };
+const PALETTE = ['#4f46e5', '#e2136e', '#f26522', '#8c3494', '#2563eb', '#1a1f71', '#f59e0b', '#10b981', '#0ea5e9', '#ef4444', '#64748b'];
+
+const major = (minor) => Math.round(Number(minor) || 0) / 100;
+const toMinor = (value) => Math.round(Number(value) * 100);
+const round1 = (value) => Math.round(value * 10) / 10;
+const pct = (part, whole) => (whole ? round1((part / whole) * 100) : 0);
+const isoDaysAgo = (days) => new Date(Date.now() - days * DAY).toISOString();
+const dayKey = (value) => new Date(new Date(value).getTime() + DHAKA_OFFSET).toISOString().slice(0, 10);
+const dayStartIso = (key) => new Date(Date.parse(`${key}T00:00:00Z`) - DHAKA_OFFSET).toISOString();
+const rangeDays = (range) => ({ '7d': 7, '30d': 30, '90d': 90 }[range] || 30);
+const clean = (value) => String(value ?? '').trim();
+const like = (value) => `%${clean(value).replace(/[%_,()]/g, ' ')}%`;
+const nowIso = () => new Date().toISOString();
+
+export function uiTxStatus(status) {
+  if (status === 'succeeded' || status === 'authorized') return 'successful';
+  if (status === 'refunded' || status === 'partially_refunded') return 'refunded';
+  if (FAILED.includes(status)) return 'failed';
+  if (status === 'processing') return 'processing';
+  return 'pending';
+}
+
+function maskPhone(value) {
+  const raw = clean(value);
+  if (!raw) return '';
+  if (raw.includes('*') || raw.includes('•')) return raw;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 6) return raw;
+  return `${raw.startsWith('+') ? '+' : ''}${digits.slice(0, 5)}•• ••• ${digits.slice(-3)}`;
+}
+const maskIp = (ip) => (ip ? String(ip).replace(/(\.\d{1,3})$/, '.**') : '—');
+
+function deviceLabel(userAgent = navigator.userAgent) {
+  const ua = String(userAgent || '');
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'Unknown OS';
+  return `${browser} · ${os}`;
+}
+
+function fail(error, fallback = 'Request failed') {
+  if (!error) return new Error(fallback);
+  const message = error.message || fallback;
+  if (error.code === '42501' || /permission denied|row-level security/i.test(message)) {
+    return new Error('Your admin account is not allowed to perform this action');
   }
+  return new Error(message);
+}
 
-  async function http(path, params) {
-    const qs = params ? '?' + new URLSearchParams(params).toString() : '';
-    const res = await fetch(API_BASE + path + qs, { headers: { Accept: 'application/json' }, credentials: 'include' });
-    if (!res.ok) throw new Error(`API ${res.status}: ${path}`);
-    return res.json();
+async function rows(query) {
+  const { data, error } = await query;
+  if (error) throw fail(error);
+  return data || [];
+}
+async function one(query) {
+  const { data, error } = await query;
+  if (error) throw fail(error);
+  return data;
+}
+async function count(query) {
+  const { count: total, error } = await query;
+  if (error) throw fail(error);
+  return total || 0;
+}
+/** Page through a query (PostgREST returns at most 1,000 rows per request). */
+async function fetchAll(build, { pageSize = 1000, max = 50000 } = {}) {
+  const out = [];
+  for (let from = 0; from < max; from += pageSize) {
+    const data = await rows(build().range(from, from + pageSize - 1));
+    out.push(...data);
+    if (data.length < pageSize) break;
   }
+  return out;
+}
 
-  // Deterministic pseudo-random so the mock chart looks the same on each load
-  function seeded(seed) {
-    let s = seed % 2147483647; if (s <= 0) s += 2147483646;
-    return () => (s = (s * 16807) % 2147483647) / 2147483647;
+/* ---------- short-lived cache (pages often request the same lists together) ---------- */
+const cache = new Map();
+function cached(key, ttlMs, loader) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
+  const promise = loader().catch((error) => { cache.delete(key); throw error; });
+  cache.set(key, { at: Date.now(), promise });
+  return promise;
+}
+export function invalidate(...prefixes) {
+  [...cache.keys()].forEach((key) => {
+    if (!prefixes.length || prefixes.some((prefix) => key.startsWith(prefix))) cache.delete(key);
+  });
+}
+
+/* ---------- signed-in admin ---------- */
+let contextPromise = null;
+
+export class AdminAccessError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+/** Resolves the signed-in admin (profile + role). Throws AdminAccessError otherwise. */
+export function adminContext() {
+  if (!contextPromise) {
+    contextPromise = (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new AdminAccessError('signed_out', 'Sign in to continue');
+      const row = await one(supabase.from('admin_users')
+        .select('profile_id,status,locked_until,deleted_at,created_at,roles(id,name,display_name),profiles(full_name,email,phone,avatar_url,job_title,last_login_at)')
+        .eq('profile_id', session.user.id).maybeSingle());
+      if (!row || row.deleted_at || row.status !== 'active' || (row.locked_until && new Date(row.locked_until) > new Date())) {
+        throw new AdminAccessError('not_admin', 'This account is not an active platform administrator');
+      }
+      return {
+        session,
+        userId: session.user.id,
+        email: row.profiles?.email || session.user.email,
+        name: row.profiles?.full_name || session.user.email,
+        roleName: row.roles?.name || '',
+        roleLabel: row.roles?.display_name || 'Admin',
+        row,
+      };
+    })().catch((error) => { contextPromise = null; throw error; });
   }
+  return contextPromise;
+}
+export function resetAdminContext() { contextPromise = null; invalidate(); }
 
-  /* ---------- mock fixtures (mirror DB rows) ---------- */
-  const KPIS = {
-    '7d':  { totalTransactions: 29840,  successfulTransactions: 29407, failedTransactions: 323,  pendingTransactions: 110,  totalVolume: 14824500,  totalRefunds: 237,  txDelta: 4.1,  successRate: 98.9, successDelta: 0.2, totalRevenue: 592400,  revenueDelta: 6.4,  riskAlerts: 4,  riskDelta: -12.0 },
-    '30d': { totalTransactions: 124850, successfulTransactions: 122844, failedTransactions: 1606, pendingTransactions: 400,  totalVolume: 61920750,  totalRefunds: 984,  txDelta: 12.5, successRate: 98.7, successDelta: 0.3, totalRevenue: 2475320, revenueDelta: 18.2, riskAlerts: 12, riskDelta: -20.0 },
-    '90d': { totalTransactions: 351200, successfulTransactions: 344489, failedTransactions: 5511, pendingTransactions: 1200, totalVolume: 178520300, totalRefunds: 2682, txDelta: 21.3, successRate: 98.4, successDelta: 0.6, totalRevenue: 7120880, revenueDelta: 27.9, riskAlerts: 37, riskDelta: -8.5 },
-  };
+/* ---------- system_settings key/value helpers ---------- */
+async function getSetting(key, fallback = null) {
+  const row = await one(supabase.from('system_settings').select('value').eq('key', key).maybeSingle());
+  return row ? row.value : fallback;
+}
+async function getSettingsByPrefix(prefix) {
+  const data = await rows(supabase.from('system_settings').select('key,value,updated_at').like('key', `${prefix}%`));
+  return data;
+}
+async function putSetting(key, value, description) {
+  const ctx = await adminContext();
+  await one(supabase.from('system_settings').upsert({ key, value, description, updated_by: ctx.userId, updated_at: nowIso() }));
+}
 
-  const SPARKS = {
-    totalTransactions: [12, 14, 13, 17, 15, 19, 18, 24, 21, 26, 30, 28, 34],
-    successRate:       [10, 12, 11, 13, 12, 15, 14, 16, 18, 17, 22, 24, 25],
-    totalRevenue:      [10, 11, 13, 12, 14, 13, 16, 15, 18, 17, 20, 22, 26],
-    riskAlerts:        [12, 13, 12, 15, 14, 18, 16, 15, 19, 17, 22, 20, 24],
-  };
+/* ---------- audit trail (append-only public.audit_logs) ---------- */
+const SECRET_FIELD = /password|secret|token|authorization|credential.*value|private.?key|recovery.?code/i;
 
-  const PROVIDERS = [
-    { id: 'prv_bkash', code: 'bkash', name: 'bKash', type: 'mfs', status: 'online', isEnabled: true, uptime: 99.9, successRate: 99.1, failureRate: 0.9, avgLatencyMs: 412, transactionCount: 40218, transactionVolume: 18542000, credentialsConfigured: true, apiBaseUrl: 'https://api.bkash.com', transactionLimit: 200000, dailyLimit: 5000000, priority: 'primary', fallbackProviderId: 'prv_nagad', logs: [{ at: '2026-11-25T00:22:00+06:00', level: 'success', message: 'Health check succeeded · 412 ms' }, { at: '2026-11-24T23:58:00+06:00', level: 'info', message: 'Credential validation completed' }] },
-    { id: 'prv_nagad', code: 'nagad', name: 'Nagad', type: 'mfs', status: 'online', isEnabled: true, uptime: 99.8, successRate: 98.6, failureRate: 1.4, avgLatencyMs: 455, transactionCount: 28642, transactionVolume: 13267000, credentialsConfigured: true, apiBaseUrl: 'https://api.mynagad.com', transactionLimit: 200000, dailyLimit: 4000000, priority: 'fallback', fallbackProviderId: 'prv_rocket', logs: [{ at: '2026-11-25T00:20:00+06:00', level: 'success', message: 'Health check succeeded · 455 ms' }, { at: '2026-11-24T22:17:00+06:00', level: 'warning', message: 'Elevated response time detected · 690 ms' }] },
-    { id: 'prv_rocket', code: 'rocket', name: 'Rocket', type: 'mfs', status: 'degraded', isEnabled: true, uptime: 99.7, successRate: 98.2, failureRate: 1.8, avgLatencyMs: 520, transactionCount: 15190, transactionVolume: 7642000, credentialsConfigured: true, apiBaseUrl: 'https://api.dutchbanglabank.com', transactionLimit: 150000, dailyLimit: 3000000, priority: 'fallback', fallbackProviderId: 'prv_upay', logs: [{ at: '2026-11-25T00:15:00+06:00', level: 'warning', message: 'Provider response degraded · 520 ms average' }, { at: '2026-11-24T21:36:00+06:00', level: 'error', message: 'Temporary upstream timeout · recovered' }] },
-    { id: 'prv_upay', code: 'upay', name: 'Upay', type: 'mfs', status: 'online', isEnabled: true, uptime: 99.6, successRate: 98.8, failureRate: 1.2, avgLatencyMs: 468, transactionCount: 10280, transactionVolume: 4285000, credentialsConfigured: true, apiBaseUrl: 'https://api.upay.systems', transactionLimit: 150000, dailyLimit: 2500000, priority: 'fallback', fallbackProviderId: '', logs: [{ at: '2026-11-25T00:10:00+06:00', level: 'success', message: 'Health check succeeded · 468 ms' }] },
-    { id: 'prv_visa', code: 'visa', name: 'Visa', type: 'card', status: 'online', isEnabled: true, uptime: 99.9, successRate: 99.3, failureRate: 0.7, avgLatencyMs: 380, transactionCount: 18760, transactionVolume: 20842000, credentialsConfigured: true, apiBaseUrl: 'https://api.visa.com', transactionLimit: 1000000, dailyLimit: 25000000, priority: 'primary', fallbackProviderId: 'prv_mastercard', logs: [{ at: '2026-11-25T00:25:00+06:00', level: 'success', message: 'Health check succeeded · 380 ms' }] },
-    { id: 'prv_mastercard', code: 'mastercard', name: 'Mastercard', type: 'card', status: 'online', isEnabled: true, uptime: 99.8, successRate: 99.0, failureRate: 1, avgLatencyMs: 395, transactionCount: 17410, transactionVolume: 19675000, credentialsConfigured: true, apiBaseUrl: 'https://api.mastercard.com', transactionLimit: 1000000, dailyLimit: 25000000, priority: 'fallback', fallbackProviderId: '', logs: [{ at: '2026-11-25T00:18:00+06:00', level: 'success', message: 'Health check succeeded · 395 ms' }] },
-  ];
+function diffChanges(before, after, fields = Object.keys(after || {})) {
+  return fields
+    .filter((field) => JSON.stringify(before?.[field] ?? null) !== JSON.stringify(after?.[field] ?? null))
+    .map((field) => ({ field, previousValue: before?.[field] ?? null, updatedValue: after?.[field] ?? null }));
+}
 
-  const ROUTING_CONFIG = {
-    autoFailover: true,
-    rules: [
-      { id: 'route_bkash', method: 'bkash', minAmount: 0, maxAmount: 50000, primaryProviderId: 'prv_bkash', fallbackProviderId: 'prv_nagad' },
-      { id: 'route_bkash_high', method: 'bkash', minAmount: 50001, maxAmount: null, primaryProviderId: 'prv_bkash', fallbackProviderId: 'prv_nagad' },
-      { id: 'route_nagad', method: 'nagad', minAmount: 0, maxAmount: null, primaryProviderId: 'prv_nagad', fallbackProviderId: 'prv_rocket' },
-      { id: 'route_rocket', method: 'rocket', minAmount: 0, maxAmount: null, primaryProviderId: 'prv_rocket', fallbackProviderId: 'prv_upay' },
-      { id: 'route_upay', method: 'upay', minAmount: 0, maxAmount: null, primaryProviderId: 'prv_upay', fallbackProviderId: 'prv_rocket' },
-      { id: 'route_visa', method: 'visa', minAmount: 0, maxAmount: null, primaryProviderId: 'prv_visa', fallbackProviderId: 'prv_mastercard' },
-      { id: 'route_mastercard', method: 'mastercard', minAmount: 0, maxAmount: null, primaryProviderId: 'prv_mastercard', fallbackProviderId: 'prv_visa' },
-    ],
-  };
-  const ROUTING_DECISIONS = [
-    { at: '2026-11-25T00:44:00+06:00', transactionId: 'TXN-8F21A9', method: 'bKash', amount: 2500, primaryProvider: 'bKash', selectedProvider: 'bKash', outcome: 'Primary selected' },
-    { at: '2026-11-25T00:41:00+06:00', transactionId: 'TXN-77C0D2', method: 'Nagad', amount: 87000, primaryProvider: 'Nagad', selectedProvider: 'Nagad', outcome: 'Primary selected' },
-    { at: '2026-11-25T00:38:00+06:00', transactionId: 'TXN-4EF200', method: 'Visa', amount: 31200, primaryProvider: 'Visa', selectedProvider: 'Visa', outcome: 'Provider declined' },
-    { at: '2026-11-25T00:35:00+06:00', transactionId: 'TXN-26C180', method: 'Rocket', amount: 5400, primaryProvider: 'Rocket', selectedProvider: 'Rocket', outcome: 'Fallback available' },
-    { at: '2026-11-25T00:31:00+06:00', transactionId: 'TXN-921B70', method: 'Visa', amount: 54900, primaryProvider: 'Visa', selectedProvider: 'Visa', outcome: 'Primary selected' },
-  ];
-
-  const FINANCIAL_SUMMARY = {
-    '7d': { processedVolume: 18425000, platformFees: 184250, providerFees: 276375, merchantPayables: 17679875, refundAmount: 284500, pendingSettlementAmount: 4280000 },
-    '30d': { processedVolume: 76284000, platformFees: 762840, providerFees: 1144260, merchantPayables: 73092400, refundAmount: 1284500, pendingSettlementAmount: 9625000 },
-    '90d': { processedVolume: 218475000, platformFees: 2184750, providerFees: 3277125, merchantPayables: 209165625, refundAmount: 3847500, pendingSettlementAmount: 18420000 },
-  };
-  const SETTLEMENTS = [
-    { id: 'STL-20261125-014', merchantId: 'mrc_1001', merchantName: 'Alpha Store', providerId: 'prv_bkash', providerName: 'bKash', period: '2026-11-25', processedVolume: 842500, platformFee: 8425, providerFee: 12638, refundAmount: 12500, payableAmount: 816562, status: 'pending', expectedAmount: 816562, settledAmount: 0, discrepancyReason: '' },
-    { id: 'STL-20261125-013', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerId: 'prv_nagad', providerName: 'Nagad', period: '2026-11-25', processedVolume: 1240000, platformFee: 12400, providerFee: 18600, refundAmount: 0, payableAmount: 1209000, status: 'pending', expectedAmount: 1209000, settledAmount: 0, discrepancyReason: '' },
-    { id: 'STL-20261124-027', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerId: 'prv_rocket', providerName: 'Rocket', period: '2026-11-24', processedVolume: 628400, platformFee: 6284, providerFee: 9426, refundAmount: 8400, payableAmount: 604290, status: 'discrepancy', expectedAmount: 604290, settledAmount: 596290, discrepancyReason: 'Provider settlement is BDT 8,000 below the expected merchant payable.' },
-    { id: 'STL-20261124-026', merchantId: 'mrc_1004', merchantName: 'Green Basket', providerId: 'prv_bkash', providerName: 'bKash', period: '2026-11-24', processedVolume: 518200, platformFee: 5182, providerFee: 7773, refundAmount: 0, payableAmount: 505245, status: 'settled', expectedAmount: 505245, settledAmount: 505245, discrepancyReason: '' },
-    { id: 'STL-20261124-025', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerId: 'prv_visa', providerName: 'Visa', period: '2026-11-24', processedVolume: 975000, platformFee: 9750, providerFee: 19500, refundAmount: 32000, payableAmount: 893750, status: 'settled', expectedAmount: 893750, settledAmount: 893750, discrepancyReason: '' },
-    { id: 'STL-20261123-019', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerId: 'prv_mastercard', providerName: 'Mastercard', period: '2026-11-23', processedVolume: 1462000, platformFee: 14620, providerFee: 29240, refundAmount: 0, payableAmount: 1418140, status: 'settled', expectedAmount: 1418140, settledAmount: 1418140, discrepancyReason: '' },
-    { id: 'STL-20261123-018', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerId: 'prv_rocket', providerName: 'Rocket', period: '2026-11-23', processedVolume: 384600, platformFee: 3846, providerFee: 5769, refundAmount: 15400, payableAmount: 359585, status: 'processing', expectedAmount: 359585, settledAmount: 0, discrepancyReason: '' },
-    { id: 'STL-20261122-011', merchantId: 'mrc_1001', merchantName: 'Alpha Store', providerId: 'prv_bkash', providerName: 'bKash', period: '2026-11-22', processedVolume: 692000, platformFee: 6920, providerFee: 10380, refundAmount: 0, payableAmount: 674700, status: 'discrepancy', expectedAmount: 674700, settledAmount: 684700, discrepancyReason: 'Provider settlement is BDT 10,000 above the expected merchant payable.' },
-    { id: 'STL-20261121-008', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerId: 'prv_visa', providerName: 'Visa', period: '2026-11-21', processedVolume: 1245000, platformFee: 12450, providerFee: 24900, refundAmount: 0, payableAmount: 1207650, status: 'settled', expectedAmount: 1207650, settledAmount: 1207650, discrepancyReason: '' },
-    { id: 'STL-20261120-004', merchantId: 'mrc_1004', merchantName: 'Green Basket', providerId: 'prv_upay', providerName: 'Upay', period: '2026-11-20', processedVolume: 286400, platformFee: 2864, providerFee: 4296, refundAmount: 6400, payableAmount: 272840, status: 'pending', expectedAmount: 272840, settledAmount: 0, discrepancyReason: '' },
-  ];
-
-  const REFUNDS = [
-    { id: 'RFD-20261125-081', transactionId: 'TXN-8F21A9', merchantId: 'mrc_1001', merchantName: 'Alpha Store', providerName: 'bKash', customer: 'Rahim Ahmed', amount: 1250, currency: 'BDT', reason: 'Duplicate charge reported by customer', status: 'requested', requestedAt: minutesAgo(18), dispute: { status: 'open', reason: 'Customer says two debits appear on the wallet statement.' }, notes: [], history: [{ at: minutesAgo(18), actor: 'Merchant', action: 'Refund requested', note: 'Partial refund requested for duplicate charge.' }] },
-    { id: 'RFD-20261125-080', transactionId: 'TXN-77C0D2', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerName: 'Nagad', customer: 'Nusrat Jahan', amount: 87000, currency: 'BDT', reason: 'Order cancelled before fulfillment', status: 'requested', requestedAt: minutesAgo(42), dispute: { status: 'none', reason: '' }, notes: [], history: [{ at: minutesAgo(42), actor: 'Merchant', action: 'Refund requested', note: 'Merchant reports order cancelled before shipment.' }] },
-    { id: 'RFD-20261125-078', transactionId: 'TXN-555D91', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerName: 'Mastercard', customer: 'Farzana Islam', amount: 12900, currency: 'BDT', reason: 'Item not received', status: 'processing', requestedAt: minutesAgo(225), dispute: { status: 'under_review', reason: 'Cardholder dispute received; delivery confirmation requested.' }, notes: [{ at: minutesAgo(60), actor: 'Admin', text: 'Requested shipping confirmation from merchant.' }], history: [{ at: minutesAgo(225), actor: 'Merchant', action: 'Refund requested', note: 'Customer reports the order was not delivered.' }, { at: minutesAgo(190), actor: 'Admin', action: 'Refund approved', note: 'Approved after initial review.' }, { at: minutesAgo(185), actor: 'System', action: 'Refund processing', note: 'Submitted to provider; awaiting confirmation.' }] },
-    { id: 'RFD-20261124-066', transactionId: 'TXN-4EF200', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerName: 'Visa', customer: 'Nabila Karim', amount: 31200, currency: 'BDT', reason: 'Service cancelled by merchant', status: 'failed', requestedAt: minutesAgo(390), dispute: { status: 'open', reason: 'Issuer requested proof of cancellation and refund.' }, notes: [{ at: minutesAgo(240), actor: 'Admin', text: 'Provider response indicated a temporary reversal failure; retry after settlement window.' }], history: [{ at: minutesAgo(390), actor: 'Merchant', action: 'Refund requested', note: 'Service cancelled; full refund requested.' }, { at: minutesAgo(360), actor: 'Admin', action: 'Refund approved', note: 'Cancellation verified.' }, { at: minutesAgo(355), actor: 'System', action: 'Refund failed', note: 'Provider could not complete reversal; manual review required.' }] },
-    { id: 'RFD-20261124-061', transactionId: 'TXN-921B70', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerName: 'Visa', customer: 'Sakib Chowdhury', amount: 54900, currency: 'BDT', reason: 'Customer returned purchase', status: 'completed', requestedAt: minutesAgo(720), dispute: { status: 'none', reason: '' }, notes: [], history: [{ at: minutesAgo(720), actor: 'Merchant', action: 'Refund requested', note: 'Return received and inspected.' }, { at: minutesAgo(700), actor: 'Admin', action: 'Refund approved', note: 'Return policy requirements met.' }, { at: minutesAgo(680), actor: 'System', action: 'Refund completed', note: 'Provider confirmed refund.' }] },
-    { id: 'RFD-20261123-052', transactionId: 'TXN-11A4F8', merchantId: 'mrc_1004', merchantName: 'Green Basket', providerName: 'bKash', customer: 'Maliha Akter', amount: 1850, currency: 'BDT', reason: 'Incorrect item supplied', status: 'rejected', requestedAt: minutesAgo(1320), dispute: { status: 'none', reason: '' }, notes: [], history: [{ at: minutesAgo(1320), actor: 'Merchant', action: 'Refund requested', note: 'Merchant evidence showed the delivered item matched the order.' }, { at: minutesAgo(1290), actor: 'Admin', action: 'Refund rejected', note: 'Insufficient evidence for refund under merchant policy.' }] },
-    { id: 'RFD-20261122-044', transactionId: 'TXN-330A65', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerName: 'Nagad', customer: 'Adnan Hossain', amount: 2400, currency: 'BDT', reason: 'Order partially fulfilled', status: 'approved', requestedAt: minutesAgo(2880), dispute: { status: 'none', reason: '' }, notes: [], history: [{ at: minutesAgo(2880), actor: 'Merchant', action: 'Refund requested', note: 'Partial refund requested for an unavailable item.' }, { at: minutesAgo(2800), actor: 'Admin', action: 'Refund approved', note: 'Inventory shortage confirmed.' }] },
-  ];
-  const REFUND_AUDIT = REFUNDS.flatMap((refund) => refund.history.map((entry, index) => ({
-    id: `${refund.id}-${index}`, refundId: refund.id, transactionId: refund.transactionId,
-    at: entry.at, actor: entry.actor, action: entry.action, note: entry.note,
-  }))).sort((a, b) => new Date(b.at) - new Date(a.at));
-
-  const MERCHANT_STATS = { total: 2350, active: 2280, suspended: 70, pending: 0 };
-
-  const ADMIN_ROLES = ['Super Admin', 'Operations Admin', 'Finance Admin', 'Support Admin', 'Read-only Analyst'];
-  const ADMIN_PERMISSIONS = [
-    { key: 'manage_admins', label: 'Manage admin accounts' },
-    { key: 'manage_merchants', label: 'Manage merchants' },
-    { key: 'manage_providers', label: 'Manage payment providers' },
-    { key: 'view_transactions', label: 'View transactions' },
-    { key: 'manage_refunds', label: 'Manage refunds and disputes' },
-    { key: 'manage_finance', label: 'Manage settlements and finance' },
-    { key: 'manage_risk', label: 'Review risk alerts' },
-    { key: 'view_audit_logs', label: 'View audit logs and system health' },
-  ];
-  const ADMIN_USERS = [
-    {
-      id: 'adm_1001', name: 'Ayesha Rahman', email: 'ayesha.rahman@purposepay.bd', role: 'Super Admin',
-      jobTitle: 'Platform Administrator', phone: '', avatarDataUrl: '',
-      status: 'active', twoFactorEnabled: true, requireApprovedNetwork: true, allowedIpRanges: ['103.110.45.0/24'],
-      permissions: ADMIN_PERMISSIONS.map((permission) => permission.key),
-      loginHistory: [
-        { at: minutesAgo(12), location: 'Dhaka, Bangladesh', ipAddress: '103.110.45.**', device: 'Chrome · Windows', outcome: 'Success', twoFactor: true },
-        { at: minutesAgo(740), location: 'Dhaka, Bangladesh', ipAddress: '103.110.45.**', device: 'Chrome · Windows', outcome: 'Success', twoFactor: true },
-        { at: minutesAgo(2160), location: 'Chattogram, Bangladesh', ipAddress: '103.110.45.**', device: 'Safari · iPhone', outcome: 'Failed · invalid password', twoFactor: false },
-      ],
-    },
-    {
-      id: 'adm_1002', name: 'Nabil Hasan', email: 'nabil.hasan@purposepay.bd', role: 'Operations Admin',
-      status: 'active', twoFactorEnabled: true, requireApprovedNetwork: false, allowedIpRanges: [],
-      permissions: ['manage_merchants', 'manage_providers', 'view_transactions', 'manage_risk', 'view_audit_logs'],
-      loginHistory: [
-        { at: minutesAgo(48), location: 'Dhaka, Bangladesh', ipAddress: '103.110.46.**', device: 'Edge · Windows', outcome: 'Success', twoFactor: true },
-        { at: minutesAgo(1980), location: 'Dhaka, Bangladesh', ipAddress: '103.110.46.**', device: 'Edge · Windows', outcome: 'Success', twoFactor: true },
-      ],
-    },
-    {
-      id: 'adm_1003', name: 'Farhana Islam', email: 'farhana.islam@purposepay.bd', role: 'Finance Admin',
-      status: 'active', twoFactorEnabled: false, requireApprovedNetwork: true, allowedIpRanges: ['103.110.45.0/24'],
-      permissions: ['view_transactions', 'manage_refunds', 'manage_finance', 'view_audit_logs'],
-      loginHistory: [
-        { at: minutesAgo(156), location: 'Dhaka, Bangladesh', ipAddress: '103.110.45.**', device: 'Chrome · macOS', outcome: 'Success', twoFactor: false },
-        { at: minutesAgo(3030), location: 'Dhaka, Bangladesh', ipAddress: '103.110.45.**', device: 'Chrome · macOS', outcome: 'Success', twoFactor: false },
-      ],
-    },
-    {
-      id: 'adm_1004', name: 'Tanvir Ahmed', email: 'tanvir.ahmed@purposepay.bd', role: 'Support Admin',
-      status: 'inactive', twoFactorEnabled: true, requireApprovedNetwork: false, allowedIpRanges: [],
-      permissions: ['view_transactions', 'manage_refunds', 'manage_risk'],
-      loginHistory: [
-        { at: minutesAgo(11200), location: 'Sylhet, Bangladesh', ipAddress: '103.110.48.**', device: 'Chrome · Android', outcome: 'Success', twoFactor: true },
-      ],
-    },
-    {
-      id: 'adm_1005', name: 'Maliha Akter', email: 'maliha.akter@purposepay.bd', role: 'Read-only Analyst',
-      status: 'active', twoFactorEnabled: true, requireApprovedNetwork: false, allowedIpRanges: [],
-      permissions: ['view_transactions', 'view_audit_logs'],
-      loginHistory: [
-        { at: minutesAgo(260), location: 'Dhaka, Bangladesh', ipAddress: '103.110.49.**', device: 'Firefox · Linux', outcome: 'Success', twoFactor: true },
-      ],
-    },
-  ];
-
-  const MERCHANTS = [
-    {
-      id: 'mrc_1001', name: 'Alpha Store', category: 'Retail', owner: 'Ayesha Rahman',
-      email: 'accounts@alphastore.bd', phone: '+880 17•• ••• 241', businessId: 'RJSC-2024-01842',
-      joinedAt: '2025-08-12', status: 'active', applicationStatus: 'approved', verificationStatus: 'verified',
-      integrationStatus: 'connected', transactionLimit: 500000, dailyLimit: 2000000,
-      permissions: ['view_transactions', 'accept_payments', 'issue_refunds'],
-      performance: { transactions: 1284, volume: 2846500, successRate: 98.6 },
-      transactions: [
-        { id: 'TXN-A81F20', date: '2025-11-24T11:42:00+06:00', amount: 12500, method: 'bKash', status: 'successful' },
-        { id: 'TXN-A81E91', date: '2025-11-23T16:08:00+06:00', amount: 4200, method: 'Visa', status: 'failed' },
-        { id: 'TXN-A81D48', date: '2025-11-22T09:18:00+06:00', amount: 7800, method: 'Nagad', status: 'successful' },
-      ],
-    },
-    {
-      id: 'mrc_1002', name: 'Daraz Express', category: 'E-commerce', owner: 'Nabil Hasan',
-      email: 'finance@darazexpress.bd', phone: '+880 18•• ••• 506', businessId: 'RJSC-2023-00917',
-      joinedAt: '2025-05-04', status: 'active', applicationStatus: 'approved', verificationStatus: 'verified',
-      integrationStatus: 'connected', transactionLimit: 1000000, dailyLimit: 5000000,
-      permissions: ['view_transactions', 'accept_payments', 'issue_refunds', 'manage_webhooks'],
-      performance: { transactions: 9832, volume: 18420300, successRate: 99.2 },
-      transactions: [
-        { id: 'TXN-D27C82', date: '2025-11-24T13:22:00+06:00', amount: 36500, method: 'Mastercard', status: 'successful' },
-        { id: 'TXN-D27B14', date: '2025-11-23T19:41:00+06:00', amount: 8900, method: 'bKash', status: 'successful' },
-        { id: 'TXN-D279A0', date: '2025-11-22T10:52:00+06:00', amount: 15300, method: 'Nagad', status: 'failed' },
-      ],
-    },
-    {
-      id: 'mrc_1003', name: 'Shohoz Tickets', category: 'Travel', owner: 'Farhan Kabir',
-      email: 'payments@shohoztickets.bd', phone: '+880 16•• ••• 118', businessId: 'RJSC-2022-04103',
-      joinedAt: '2025-03-19', status: 'active', applicationStatus: 'approved', verificationStatus: 'pending',
-      integrationStatus: 'pending', transactionLimit: 250000, dailyLimit: 1000000,
-      permissions: ['view_transactions', 'accept_payments'],
-      performance: { transactions: 3487, volume: 7264000, successRate: 96.8 },
-      transactions: [
-        { id: 'TXN-S55B20', date: '2025-11-24T08:18:00+06:00', amount: 2200, method: 'Rocket', status: 'successful' },
-        { id: 'TXN-S55A07', date: '2025-11-23T15:22:00+06:00', amount: 18700, method: 'Visa', status: 'failed' },
-        { id: 'TXN-S559E1', date: '2025-11-22T12:06:00+06:00', amount: 6500, method: 'bKash', status: 'successful' },
-      ],
-    },
-    {
-      id: 'mrc_1004', name: 'Green Basket', category: 'Grocery', owner: 'Samira Islam',
-      email: 'hello@greenbasket.bd', phone: '+880 19•• ••• 883', businessId: 'RJSC-2024-02775',
-      joinedAt: '2025-09-10', status: 'suspended', applicationStatus: 'approved', verificationStatus: 'verified',
-      integrationStatus: 'disconnected', transactionLimit: 100000, dailyLimit: 500000,
-      permissions: ['view_transactions'],
-      performance: { transactions: 642, volume: 928400, successRate: 94.1 },
-      transactions: [
-        { id: 'TXN-G19A34', date: '2025-11-20T14:12:00+06:00', amount: 1350, method: 'Nagad', status: 'successful' },
-        { id: 'TXN-G19911', date: '2025-11-19T10:08:00+06:00', amount: 4200, method: 'bKash', status: 'failed' },
-      ],
-    },
-    {
-      id: 'mrc_1005', name: 'Pixel Point', category: 'Electronics', owner: 'Imran Chowdhury',
-      email: 'ops@pixelpoint.bd', phone: '+880 15•• ••• 792', businessId: 'RJSC-2023-03651',
-      joinedAt: '2025-07-28', status: 'active', applicationStatus: 'approved', verificationStatus: 'verified',
-      integrationStatus: 'attention', transactionLimit: 400000, dailyLimit: 1500000,
-      permissions: ['view_transactions', 'accept_payments', 'manage_webhooks'],
-      performance: { transactions: 2156, volume: 5186000, successRate: 97.4 },
-      transactions: [
-        { id: 'TXN-P04D52', date: '2025-11-24T17:02:00+06:00', amount: 54900, method: 'Visa', status: 'successful' },
-        { id: 'TXN-P04C18', date: '2025-11-23T14:33:00+06:00', amount: 11200, method: 'Mastercard', status: 'failed' },
-      ],
-    },
-    {
-      id: 'mrc_1006', name: 'Nirapod Health', category: 'Healthcare', owner: 'Dr. Tania Sultana',
-      email: 'admin@nirapodhealth.bd', phone: '+880 13•• ••• 469', businessId: 'RJSC-2025-00614',
-      joinedAt: '2025-11-22', status: 'pending', applicationStatus: 'pending', verificationStatus: 'pending',
-      integrationStatus: 'not_started', transactionLimit: 100000, dailyLimit: 300000,
-      permissions: ['view_transactions', 'accept_payments'],
-      performance: { transactions: 0, volume: 0, successRate: 0 }, transactions: [],
-    },
-    {
-      id: 'mrc_1007', name: 'Riverstone Cafe', category: 'Food & Beverage', owner: 'Mahmud Karim',
-      email: 'team@riverstonecafe.bd', phone: '+880 14•• ••• 923', businessId: 'RJSC-2025-00629',
-      joinedAt: '2025-11-24', status: 'pending', applicationStatus: 'pending', verificationStatus: 'pending',
-      integrationStatus: 'not_started', transactionLimit: 100000, dailyLimit: 300000,
-      permissions: ['view_transactions', 'accept_payments'],
-      performance: { transactions: 0, volume: 0, successRate: 0 }, transactions: [],
-    },
-  ];
-
-  const RISK_ALERTS = [
-    { id: 'RSK-20261125-014', type: 'repeated_failed_transactions', title: 'Repeated failed transactions', severity: 'high', status: 'open', createdAt: minutesAgo(6), merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', transactionId: 'TXN-26C180', amount: 5400, paymentMethod: 'Rocket', summary: 'Multiple payment attempts for the same order failed in a short period.', evidence: ['4 failed attempts for order ORD-S6124 within 12 minutes.', 'Two attempts share the same amount and payment method.', 'Latest provider response: insufficient funds.'], recommendation: 'Review the failed attempts and confirm whether retries are expected before contacting the merchant.' },
-    { id: 'RSK-20261125-013', type: 'possible_duplicate_payment', title: 'Possible duplicate payment', severity: 'critical', status: 'open', createdAt: minutesAgo(14), merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', transactionId: 'TXN-26C181', amount: 5400, paymentMethod: 'Rocket', summary: 'Two transactions share a merchant order reference and amount; settlement is not yet confirmed.', evidence: ['Transactions TXN-26C180 and TXN-26C181 match order ORD-S6124.', 'Both attempts are for BDT 5,400 using Rocket.', 'One attempt is failed and one remains pending.'], recommendation: 'Check provider settlement records and transaction lifecycle before deciding whether a customer was charged twice.' },
-    { id: 'RSK-20261125-012', type: 'unusual_transaction_amount', title: 'Unusual transaction amount', severity: 'high', status: 'investigating', createdAt: minutesAgo(27), merchantId: 'mrc_1002', merchantName: 'Daraz Express', transactionId: 'TXN-77C0D2', amount: 87000, paymentMethod: 'Nagad', summary: 'Transaction amount is substantially above this merchant’s recent typical range.', evidence: ['Amount is BDT 87,000.', 'Amount is 4.2× the merchant’s 30-day median.', 'Provider authorization timed out; payment outcome requires confirmation.'], recommendation: 'Verify the order and compare against the merchant’s transaction and settlement history.' },
-    { id: 'RSK-20261125-011', type: 'unusual_transaction_frequency', title: 'Unusual transaction frequency', severity: 'medium', status: 'open', createdAt: minutesAgo(39), merchantId: 'mrc_1001', merchantName: 'Alpha Store', transactionId: 'TXN-8F21A9', amount: 2500, paymentMethod: 'bKash', summary: 'Transaction attempts from a masked customer identifier are arriving more frequently than usual.', evidence: ['9 attempts observed in 5 minutes.', 'Recent baseline is 2 attempts per 5-minute window.', 'Attempts include both successful and failed outcomes.'], recommendation: 'Review the linked activity and contact the merchant if this pattern is not expected.' },
-    { id: 'RSK-20261125-010', type: 'suspicious_merchant_activity', title: 'Suspicious merchant activity', severity: 'high', status: 'open', createdAt: minutesAgo(53), merchantId: 'mrc_1005', merchantName: 'Pixel Point', transactionId: 'TXN-921B70', amount: 54900, paymentMethod: 'Visa', summary: 'Merchant payment performance has changed sharply compared with its recent baseline.', evidence: ['Failure rate increased from 2.6% to 11.8% over the latest hour.', 'Several high-value attempts occurred outside the merchant’s typical pattern.', 'No account restriction has been applied automatically.'], recommendation: 'Review merchant profile, recent transactions, and integration status before taking account action.' },
-    { id: 'RSK-20261125-009', type: 'unusual_login_attempts', title: 'Unusual login attempts', severity: 'critical', status: 'open', createdAt: minutesAgo(68), merchantId: 'mrc_1004', merchantName: 'Green Basket', transactionId: '', amount: 0, paymentMethod: 'Admin portal', summary: 'Repeated unsuccessful sign-in attempts were detected for a merchant account.', evidence: ['12 unsuccessful sign-in attempts within 8 minutes.', 'Attempts originated from multiple network locations.', 'Account remains active; no automatic lock was applied by this demo.'], recommendation: 'Verify the account owner through the approved support process and review authentication logs.' },
-    { id: 'RSK-20261124-008', type: 'possible_duplicate_payment', title: 'Possible duplicate payment', severity: 'medium', status: 'resolved', createdAt: minutesAgo(980), merchantId: 'mrc_1004', merchantName: 'Green Basket', transactionId: 'TXN-11A4F8', amount: 1850, paymentMethod: 'bKash', summary: 'Repeated order reference was reviewed against provider settlement records.', evidence: ['Two requests shared the same order reference.', 'Provider settlement confirmed one captured payment only.', 'Merchant confirmed the second request was a retry.'], recommendation: 'No further action required; retain the alert for audit history.' },
-  ];
-
-  const SYSTEM_HEALTH = {
-    api: { name: 'Core API', status: 'green', uptime: 99.98, averageResponseMs: 186, p95ResponseMs: 342, requestsPerMinute: 1842, failedRequests24h: 24 },
-    database: { name: 'Primary database', status: 'green', uptime: 99.99, connections: 42, connectionLimit: 100, replicationLagMs: 38 },
-    webhook: { name: 'Webhook delivery', status: 'yellow', deliveryRate: 98.7, pending: 14, failed24h: 6, averageDeliveryMs: 428 },
-    jobs: { name: 'Background jobs', status: 'yellow', queued: 8, running: 3, failed24h: 2, oldestQueuedMinutes: 7 },
-    backgroundJobs: [
-      { id: 'job_201', name: 'Settlement reconciliation', queue: 'finance', status: 'running', lastRunAt: minutesAgo(2), durationMs: 842 },
-      { id: 'job_198', name: 'Webhook retry dispatcher', queue: 'delivery', status: 'queued', lastRunAt: minutesAgo(5), durationMs: 0 },
-      { id: 'job_193', name: 'Provider health probe', queue: 'monitoring', status: 'completed', lastRunAt: minutesAgo(7), durationMs: 318 },
-      { id: 'job_188', name: 'Daily merchant summary', queue: 'reports', status: 'failed', lastRunAt: minutesAgo(22), durationMs: 5021 },
-    ],
-    servers: [
-      { id: 'app-node-01', name: 'Application node 01', status: 'green', cpuPercent: 38, memoryPercent: 61, diskPercent: 44 },
-      { id: 'app-node-02', name: 'Application node 02', status: 'yellow', cpuPercent: 76, memoryPercent: 82, diskPercent: 49 },
-      { id: 'worker-node-01', name: 'Worker node 01', status: 'green', cpuPercent: 42, memoryPercent: 58, diskPercent: 37 },
-    ],
-    failedRequests: [
-      { id: 'req_01JCS8F2', at: minutesAgo(4), method: 'POST', route: '/api/v1/transactions', statusCode: 502, durationMs: 1204, requestId: 'req_01JCS8F2', message: 'Upstream provider timeout' },
-      { id: 'req_01JCS7D1', at: minutesAgo(19), method: 'GET', route: '/api/v1/providers/health', statusCode: 503, durationMs: 892, requestId: 'req_01JCS7D1', message: 'Provider health check unavailable' },
-      { id: 'req_01JCS6A9', at: minutesAgo(46), method: 'POST', route: '/api/v1/webhooks/dispatch', statusCode: 504, durationMs: 5000, requestId: 'req_01JCS6A9', message: 'Delivery attempt exceeded timeout' },
-      { id: 'req_01JCS4B6', at: minutesAgo(92), method: 'POST', route: '/api/v1/refunds', statusCode: 502, durationMs: 1340, requestId: 'req_01JCS4B6', message: 'Provider connection reset' },
-    ],
-    webhooks: [
-      { id: 'wh_8041', event: 'payment.succeeded', destination: 'merchant-•••-01', status: 'delivered', attempts: 1, durationMs: 214, updatedAt: minutesAgo(2) },
-      { id: 'wh_8038', event: 'refund.updated', destination: 'merchant-•••-14', status: 'retrying', attempts: 3, durationMs: 5000, updatedAt: minutesAgo(11) },
-      { id: 'wh_8029', event: 'payment.failed', destination: 'merchant-•••-07', status: 'failed', attempts: 5, durationMs: 5000, updatedAt: minutesAgo(33) },
-      { id: 'wh_8025', event: 'settlement.completed', destination: 'merchant-•••-03', status: 'delivered', attempts: 1, durationMs: 186, updatedAt: minutesAgo(51) },
-    ],
-    errorLogs: [
-      { id: 'ERR-9001', at: minutesAgo(4), level: 'error', service: 'transaction-api', message: 'Provider request timed out before response classification.', requestId: 'req_01JCS8F2' },
-      { id: 'ERR-8998', at: minutesAgo(11), level: 'warning', service: 'webhook-worker', message: 'Webhook delivery attempt 3 failed; retry scheduled with backoff.', requestId: 'wh_8038' },
-      { id: 'ERR-8991', at: minutesAgo(22), level: 'error', service: 'report-worker', message: 'Merchant summary job failed after retry limit.', requestId: 'job_188' },
-      { id: 'ERR-8986', at: minutesAgo(33), level: 'critical', service: 'webhook-worker', message: 'Webhook delivery exhausted retry policy; operator review required.', requestId: 'wh_8029' },
-      { id: 'ERR-8977', at: minutesAgo(46), level: 'warning', service: 'provider-monitor', message: 'Health check returned a gateway timeout; next probe scheduled.', requestId: 'req_01JCS6A9' },
-    ],
-    performance: [
-      { label: '00:00', responseMs: 172, errorRate: 0.6, requestsPerMinute: 1630 },
-      { label: '04:00', responseMs: 184, errorRate: 0.9, requestsPerMinute: 1120 },
-      { label: '08:00', responseMs: 166, errorRate: 0.5, requestsPerMinute: 1920 },
-      { label: '12:00', responseMs: 212, errorRate: 1.4, requestsPerMinute: 2410 },
-      { label: '16:00', responseMs: 198, errorRate: 1.1, requestsPerMinute: 2180 },
-      { label: '20:00', responseMs: 186, errorRate: 0.8, requestsPerMinute: 1842 },
-    ],
-  };
-
-  const ACTIVITY = [
-    { id: 'act_1', kind: 'transaction', title: 'New transaction from Rahim Ahmed', meta: '৳ 2,500 via bKash', status: 'success', createdAt: minutesAgo(2) },
-    { id: 'act_2', kind: 'routing',     title: 'Routing rule updated: High Value Rule', meta: 'by Admin', status: 'updated', createdAt: minutesAgo(5) },
-    { id: 'act_3', kind: 'risk',        title: 'Risk alert: Unusual transaction pattern', meta: '৳ 87,000 via Nagad', status: 'flagged', createdAt: minutesAgo(8) },
-    { id: 'act_4', kind: 'merchant',    title: 'New merchant registered: Alpha Store', meta: '', status: 'active', createdAt: minutesAgo(120) },
-    { id: 'act_5', kind: 'refund',      title: 'Refund completed for TXN-41B82C', meta: '৳ 1,200 via Visa', status: 'success', createdAt: minutesAgo(185) },
-    { id: 'act_6', kind: 'provider',    title: 'Provider health check completed', meta: 'All providers operational', status: 'updated', createdAt: minutesAgo(240) },
-  ];
-
-  const PAYMENT_METHODS = [
-    { code: 'bkash', name: 'bKash', color: '#e2136e', share: 0.32 },
-    { code: 'nagad', name: 'Nagad', color: '#f26522', share: 0.22 },
-    { code: 'rocket', name: 'Rocket', color: '#8c3494', share: 0.12 },
-    { code: 'upay', name: 'Upay', color: '#2563eb', share: 0.12 },
-    { code: 'visa', name: 'Visa', color: '#1a1f71', share: 0.12 },
-    { code: 'mastercard', name: 'Mastercard', color: '#f59e0b', share: 0.10 },
-  ];
-
-  const TRANSACTIONS = [
-    { id: 'TXN-8F21A9', merchantId: 'mrc_1001', merchantName: 'Alpha Store', providerId: 'prv_bkash', providerName: 'bKash', amount: 2500, currency: 'BDT', status: 'successful', paymentMethod: 'bKash', createdAt: minutesAgo(12), reference: 'ORD-A1008', customer: 'Rahim Ahmed', customerPhone: '+880 17•• ••• 241', duplicateGroup: '', failureReason: '', providerReference: 'BK-901872', history: [{ status: 'created', at: minutesAgo(12), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(12), note: 'Request sent to bKash' }, { status: 'successful', at: minutesAgo(11), note: 'Provider confirmed payment' }] },
-    { id: 'TXN-77C0D2', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerId: 'prv_nagad', providerName: 'Nagad', amount: 87000, currency: 'BDT', status: 'failed', paymentMethod: 'Nagad', createdAt: minutesAgo(34), reference: 'ORD-D7781', customer: 'Nusrat Jahan', customerPhone: '+880 18•• ••• 506', duplicateGroup: '', failureReason: 'Provider timeout after authorization request', providerReference: 'NG-663281', investigation: { initiatedAt: minutesAgo(34), selectedProvider: 'Nagad', retryAttempts: 1, apiAttempts: [{ attempt: 1, at: minutesAgo(34), requestStatus: 'Sent', requestHttpStatus: '202 Accepted', responseStatus: 'Timed out', responseHttpStatus: 'No response', latencyMs: 5000 }, { attempt: 2, at: minutesAgo(33.5), requestStatus: 'Sent', requestHttpStatus: '202 Accepted', responseStatus: 'Timed out', responseHttpStatus: 'No response', latencyMs: 5000 }] }, history: [{ status: 'created', at: minutesAgo(34), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(34), note: 'Request sent to Nagad' }, { status: 'failed', at: minutesAgo(33), note: 'Provider did not respond before timeout' }] },
-    { id: 'TXN-26C180', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerId: 'prv_rocket', providerName: 'Rocket', amount: 5400, currency: 'BDT', status: 'failed', paymentMethod: 'Rocket', createdAt: minutesAgo(51), reference: 'ORD-S6124', customer: 'Tanvir Hasan', customerPhone: '+880 16•• ••• 118', duplicateGroup: 'DUP-ORD-S6124', failureReason: 'Insufficient funds', providerReference: 'RK-440182', investigation: { initiatedAt: minutesAgo(51), selectedProvider: 'Rocket', retryAttempts: 0, apiAttempts: [{ attempt: 1, at: minutesAgo(51), requestStatus: 'Sent', requestHttpStatus: '200 OK', responseStatus: 'Declined', responseHttpStatus: '200 OK', latencyMs: 842 }] }, history: [{ status: 'created', at: minutesAgo(51), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(50), note: 'Request sent to Rocket' }, { status: 'failed', at: minutesAgo(49), note: 'Provider declined: insufficient funds' }] },
-    { id: 'TXN-26C181', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerId: 'prv_rocket', providerName: 'Rocket', amount: 5400, currency: 'BDT', status: 'pending', paymentMethod: 'Rocket', createdAt: minutesAgo(48), reference: 'ORD-S6124', customer: 'Tanvir Hasan', customerPhone: '+880 16•• ••• 118', duplicateGroup: 'DUP-ORD-S6124', failureReason: '', providerReference: 'RK-440196', history: [{ status: 'created', at: minutesAgo(48), note: 'Retry received for existing order reference' }, { status: 'processing', at: minutesAgo(47), note: 'Retry sent to Rocket; response pending' }] },
-    { id: 'TXN-11A4F8', merchantId: 'mrc_1004', merchantName: 'Green Basket', providerId: 'prv_bkash', providerName: 'bKash', amount: 1850, currency: 'BDT', status: 'successful', paymentMethod: 'bKash', createdAt: minutesAgo(87), reference: 'ORD-G3018', customer: 'Maliha Akter', customerPhone: '+880 19•• ••• 883', duplicateGroup: '', failureReason: '', providerReference: 'BK-901301', history: [{ status: 'created', at: minutesAgo(87), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(86), note: 'Request sent to bKash' }, { status: 'successful', at: minutesAgo(85), note: 'Provider confirmed payment' }] },
-    { id: 'TXN-921B70', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerId: 'prv_visa', providerName: 'Visa', amount: 54900, currency: 'BDT', status: 'successful', paymentMethod: 'Visa', createdAt: minutesAgo(132), reference: 'ORD-P8042', customer: 'Sakib Chowdhury', customerPhone: '+880 15•• ••• 792', duplicateGroup: '', failureReason: '', providerReference: 'VS-778310', history: [{ status: 'created', at: minutesAgo(132), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(131), note: 'Authorization requested from Visa' }, { status: 'successful', at: minutesAgo(130), note: 'Authorization approved and captured' }] },
-    { id: 'TXN-555D91', merchantId: 'mrc_1002', merchantName: 'Daraz Express', providerId: 'prv_mastercard', providerName: 'Mastercard', amount: 12900, currency: 'BDT', status: 'refunded', paymentMethod: 'Mastercard', createdAt: minutesAgo(245), reference: 'ORD-D7752', customer: 'Farzana Islam', customerPhone: '+880 18•• ••• 506', duplicateGroup: '', failureReason: '', providerReference: 'MC-330184', history: [{ status: 'created', at: minutesAgo(245), note: 'Payment request received' }, { status: 'successful', at: minutesAgo(243), note: 'Payment captured' }, { status: 'refunded', at: minutesAgo(208), note: 'Refund completed by merchant' }] },
-    { id: 'TXN-8A199C', merchantId: 'mrc_1001', merchantName: 'Alpha Store', providerId: 'prv_upay', providerName: 'Upay', amount: 7300, currency: 'BDT', status: 'processing', paymentMethod: 'Upay', createdAt: minutesAgo(7), reference: 'ORD-A1012', customer: 'Nafis Mahmud', customerPhone: '+880 17•• ••• 241', duplicateGroup: '', failureReason: '', providerReference: 'UP-612982', history: [{ status: 'created', at: minutesAgo(7), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(6), note: 'Waiting for provider confirmation' }] },
-    { id: 'TXN-4EF200', merchantId: 'mrc_1003', merchantName: 'Shohoz Tickets', providerId: 'prv_visa', providerName: 'Visa', amount: 31200, currency: 'BDT', status: 'failed', paymentMethod: 'Visa', createdAt: minutesAgo(316), reference: 'ORD-S6103', customer: 'Nabila Karim', customerPhone: '+880 16•• ••• 118', duplicateGroup: '', failureReason: 'Card issuer declined authorization', providerReference: 'VS-777112', investigation: { initiatedAt: minutesAgo(316), selectedProvider: 'Visa', retryAttempts: 0, apiAttempts: [{ attempt: 1, at: minutesAgo(316), requestStatus: 'Sent', requestHttpStatus: '200 OK', responseStatus: 'Declined', responseHttpStatus: '200 OK', latencyMs: 612 }] }, history: [{ status: 'created', at: minutesAgo(316), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(315), note: 'Authorization requested from Visa' }, { status: 'failed', at: minutesAgo(314), note: 'Issuer returned decline code 05' }] },
-    { id: 'TXN-330A65', merchantId: 'mrc_1005', merchantName: 'Pixel Point', providerId: 'prv_nagad', providerName: 'Nagad', amount: 4800, currency: 'BDT', status: 'successful', paymentMethod: 'Nagad', createdAt: minutesAgo(520), reference: 'ORD-P8018', customer: 'Adnan Hossain', customerPhone: '+880 15•• ••• 792', duplicateGroup: '', failureReason: '', providerReference: 'NG-662420', history: [{ status: 'created', at: minutesAgo(520), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(519), note: 'Request sent to Nagad' }, { status: 'successful', at: minutesAgo(518), note: 'Provider confirmed payment' }] },
-    { id: 'TXN-105B22', merchantId: 'mrc_1004', merchantName: 'Green Basket', providerId: 'prv_rocket', providerName: 'Rocket', amount: 950, currency: 'BDT', status: 'failed', paymentMethod: 'Rocket', createdAt: minutesAgo(1440), reference: 'ORD-G2988', customer: 'Maliha Akter', customerPhone: '+880 19•• ••• 883', duplicateGroup: '', failureReason: 'Customer cancelled the payment', providerReference: 'RK-438102', investigation: { initiatedAt: minutesAgo(1440), selectedProvider: 'Rocket', retryAttempts: 0, apiAttempts: [{ attempt: 1, at: minutesAgo(1440), requestStatus: 'Sent', requestHttpStatus: '200 OK', responseStatus: 'Cancelled', responseHttpStatus: '200 OK', latencyMs: 32500 }] }, history: [{ status: 'created', at: minutesAgo(1440), note: 'Payment request received' }, { status: 'processing', at: minutesAgo(1439), note: 'Waiting for customer authorization' }, { status: 'failed', at: minutesAgo(1435), note: 'Customer cancelled payment session' }] },
-  ];
-
-  const RECONCILIATION_BATCHES = [
-    { id: 'REC-20261125-001', providerId: 'prv_bkash', providerName: 'bKash', filename: 'bkash-settlement-2026-11-24.csv (sample)', importedAt: minutesAgo(24), status: 'review_required', records: [
-      { providerReference: 'BK-901872', transactionId: 'TXN-8F21A9', amount: 2500, currency: 'BDT', status: 'settled', settledAt: minutesAgo(120) },
-      { providerReference: 'BK-901301', transactionId: 'TXN-11A4F8', amount: 1800, currency: 'BDT', status: 'settled', settledAt: minutesAgo(360) },
-      { providerReference: 'BK-ORPHAN-5501', transactionId: 'TXN-UNKNOWN', amount: 4200, currency: 'BDT', status: 'settled', settledAt: minutesAgo(310) },
-      { providerReference: 'BK-901872', transactionId: 'TXN-8F21A9', amount: 2500, currency: 'BDT', status: 'settled', settledAt: minutesAgo(119) },
-    ] },
-  ];
-
-  const AUDIT_LOGS = [
-    { id: 'aud_1', createdAt: minutesAgo(12), eventType: 'auth.login', category: 'authentication', action: 'Admin signed in', actorName: 'Ayesha Rahman', actorId: 'adm_1001', ipAddress: '103.110.45.**', outcome: 'success', target: 'Admin session', changes: [] },
-    { id: 'aud_2', createdAt: minutesAgo(28), eventType: 'merchant.application.approved', category: 'merchant', action: 'Approved merchant application', actorName: 'Nabil Hasan', actorId: 'adm_1002', ipAddress: '103.110.46.**', outcome: 'success', target: 'Green Basket · mrc_1004', changes: [{ field: 'applicationStatus', previousValue: 'pending', updatedValue: 'approved' }, { field: 'status', previousValue: 'pending', updatedValue: 'active' }] },
-    { id: 'aud_3', createdAt: minutesAgo(43), eventType: 'provider.configuration.updated', category: 'provider', action: 'Updated payment provider configuration', actorName: 'Ayesha Rahman', actorId: 'adm_1001', ipAddress: '103.110.45.**', outcome: 'success', target: 'Rocket · prv_rocket', changes: [{ field: 'transactionLimit', previousValue: '120,000 BDT', updatedValue: '150,000 BDT' }, { field: 'apiCredentials', previousValue: 'Configured · value masked', updatedValue: 'Configured · value masked' }] },
-    { id: 'aud_4', createdAt: minutesAgo(65), eventType: 'routing.configuration.updated', category: 'routing', action: 'Updated smart routing configuration', actorName: 'Ayesha Rahman', actorId: 'adm_1001', ipAddress: '103.110.45.**', outcome: 'success', target: 'MFS routing rules', changes: [{ field: 'primaryProvider', previousValue: 'bKash', updatedValue: 'Nagad' }, { field: 'fallbackProvider', previousValue: 'Nagad', updatedValue: 'Rocket' }] },
-    { id: 'aud_5', createdAt: minutesAgo(102), eventType: 'refund.decision.rejected', category: 'refund', action: 'Rejected refund request', actorName: 'Farhana Islam', actorId: 'adm_1003', ipAddress: '103.110.45.**', outcome: 'success', target: 'RFD-20261124-003', changes: [{ field: 'status', previousValue: 'requested', updatedValue: 'rejected' }] },
-    { id: 'aud_6', createdAt: minutesAgo(156), eventType: 'auth.login.failed', category: 'authentication', action: 'Admin sign-in failed · invalid password', actorName: 'Unknown admin · far***@example.com', actorId: 'unknown', ipAddress: '103.110.47.**', outcome: 'failure', target: 'Admin sign-in', changes: [] },
-    { id: 'aud_7', createdAt: minutesAgo(220), eventType: 'merchant.account.suspended', category: 'merchant', action: 'Suspended merchant account', actorName: 'Nabil Hasan', actorId: 'adm_1002', ipAddress: '103.110.46.**', outcome: 'success', target: 'Pixel Point · mrc_1005', changes: [{ field: 'status', previousValue: 'active', updatedValue: 'suspended' }] },
-    { id: 'aud_8', createdAt: minutesAgo(280), eventType: 'auth.logout', category: 'authentication', action: 'Admin signed out', actorName: 'Farhana Islam', actorId: 'adm_1003', ipAddress: '103.110.45.**', outcome: 'success', target: 'Admin session', changes: [] },
-  ];
-
-  function recordAudit(entry) {
-    const secretField = /password|secret|token|authorization|credential.*value|private.?key|recovery.?code/i;
-    const changes = (entry.changes || []).filter((change) => !secretField.test(change.field || '')).map((change) => ({
-      field: String(change.field || 'configuration'),
-      previousValue: structuredCloneSafe(change.previousValue ?? null),
-      updatedValue: structuredCloneSafe(change.updatedValue ?? null),
+async function recordAudit({ action, label, category, entityType, entityId, target, changes = [], merchantId = null, outcome = 'success', note, extra = {} }) {
+  try {
+    const ctx = await adminContext();
+    const safeChanges = changes.filter((change) => !SECRET_FIELD.test(change.field || ''));
+    await one(supabase.from('audit_logs').insert({
+      merchant_id: merchantId,
+      actor_type: 'admin',
+      actor_profile_id: ctx.userId,
+      actor_name: ctx.name,
+      action,
+      action_label: label,
+      entity_type: entityType,
+      entity_id: entityId == null ? null : String(entityId),
+      changes: safeChanges,
+      metadata: { category, outcome, target, note: note || undefined, source: 'admin-dashboard', ...extra },
+      user_agent: navigator.userAgent.slice(0, 400),
     }));
-    const record = {
-      id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      createdAt: new Date().toISOString(),
-      eventType: entry.eventType || 'configuration.updated',
-      category: entry.category || 'security',
-      action: String(entry.action || 'Administrative action'),
-      actorName: String(entry.actorName || 'Ayesha Rahman'),
-      actorId: String(entry.actorId || 'adm_1001'),
-      ipAddress: String(entry.ipAddress || '103.110.45.**').replace(/(\.\d{1,3})$/, '.**'),
-      outcome: entry.outcome || 'success',
-      target: String(entry.target || 'Platform'),
-      changes,
-    };
-    AUDIT_LOGS.unshift(record);
-    return record;
+    invalidate('audit');
+  } catch (error) {
+    console.error('Unable to write audit log', error);
   }
+}
 
-  function auditChanges(before, after, fields = Object.keys(after)) {
-    return fields.filter((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))
-      .map((field) => ({ field, previousValue: before[field] ?? null, updatedValue: after[field] ?? null }));
+function auditCategory(row) {
+  if (row.metadata?.category) return row.metadata.category;
+  const action = String(row.action || '');
+  if (action.startsWith('auth.')) return 'authentication';
+  const head = action.split('.')[0];
+  if (['merchant', 'provider', 'routing', 'refund', 'reconciliation', 'admin'].includes(head)) return head;
+  if (['api_key', 'webhook', 'webhook_endpoint', 'webhook_secret', 'risk'].includes(head)) return 'security';
+  if (row.entity_type === 'merchant') return 'merchant';
+  if (row.entity_type === 'refund') return 'refund';
+  return 'security';
+}
+
+function auditChangeList(changes) {
+  if (Array.isArray(changes)) return changes.map((change) => ({ field: String(change.field || 'value'), previousValue: change.previousValue ?? null, updatedValue: change.updatedValue ?? null }));
+  if (changes && typeof changes === 'object' && (changes.before || changes.after)) {
+    const before = changes.before || {};
+    const after = changes.after || {};
+    return diffChanges(before, after, [...new Set([...Object.keys(before), ...Object.keys(after)])]);
   }
+  return [];
+}
 
-  function maskAdminEmail(value) {
-    const [name, domain] = String(value || '').split('@');
-    return domain ? `${name.slice(0, 3)}***@${domain}` : 'Unknown admin';
-  }
-
-  const NOTIFICATIONS = [
-    { id: 'ntf_1', category: 'suspicious_activity', title: '3 high-severity risk alerts need review', createdAt: minutesAgo(8), level: 'danger', read: false, page: 'risk' },
-    { id: 'ntf_2', category: 'provider_downtime', title: 'Rocket provider response is degraded', createdAt: minutesAgo(22), level: 'warning', read: false, page: 'monitor' },
-    { id: 'ntf_3', category: 'merchant_registration', title: 'New merchant application received · Delta Commerce', createdAt: minutesAgo(36), level: 'info', read: false, page: 'merchants' },
-    { id: 'ntf_4', category: 'transaction_failure', title: 'Transaction failure rate exceeded the configured threshold', createdAt: minutesAgo(58), level: 'danger', read: false, page: 'transactions' },
-    { id: 'ntf_5', category: 'failed_settlement', title: 'Settlement batch SET-2026-114 failed processing', createdAt: minutesAgo(92), level: 'danger', read: false, page: 'finance' },
-    { id: 'ntf_6', category: 'reconciliation_mismatch', title: 'Provider statement contains unmatched records', createdAt: minutesAgo(140), level: 'warning', read: true, page: 'reconciliation' },
-    { id: 'ntf_7', category: 'refund_status', title: 'A refund request needs review', createdAt: minutesAgo(190), level: 'info', read: true, page: 'refunds' },
-    { id: 'ntf_8', category: 'system_maintenance', title: 'Scheduled maintenance window announced', createdAt: minutesAgo(260), level: 'info', read: true, page: 'monitor' },
-  ];
-
-  const ALERT_PREFERENCE_RULES = {
-    merchant_registration: { label: 'New merchant registration', description: 'Notify when a merchant submits a registration application.' },
-    provider_downtime: { label: 'Provider downtime', description: 'Alert when a payment provider remains unavailable.', threshold: { field: 'thresholdMinutes', label: 'Downtime before alert', unit: 'minutes', min: 1, max: 1440, step: 1, defaultValue: 5 } },
-    transaction_failure: { label: 'High transaction failure rate', description: 'Alert when failures exceed the rate across a minimum transaction sample.', threshold: { field: 'thresholdPercent', label: 'Failure rate', unit: '%', min: 1, max: 100, step: 0.1, defaultValue: 5 }, secondaryThreshold: { field: 'minimumTransactions', label: 'Minimum transactions', unit: 'transactions', min: 1, max: 10000, step: 1, defaultValue: 20 } },
-    suspicious_activity: { label: 'Suspicious activity', description: 'Alert when risk activity reaches the configured score.', threshold: { field: 'minimumRiskScore', label: 'Minimum risk score', unit: '/ 100', min: 1, max: 100, step: 1, defaultValue: 75 } },
-    failed_settlement: { label: 'Failed settlement', description: 'Alert when a settlement fails and meets the minimum amount.', threshold: { field: 'minimumAmount', label: 'Minimum settlement amount', unit: 'BDT', min: 0, max: 100000000, step: 100, defaultValue: 0 } },
-    reconciliation_mismatch: { label: 'Reconciliation mismatch', description: 'Alert when unmatched or mismatched records meet the amount threshold.', threshold: { field: 'minimumAmount', label: 'Minimum mismatch amount', unit: 'BDT', min: 0, max: 100000000, step: 100, defaultValue: 1000 } },
-    refund_status: { label: 'Refund status', description: 'Notify when a refund is approved, rejected, completed, or fails.' },
-    system_maintenance: { label: 'System maintenance', description: 'Notify about scheduled maintenance and service-impacting updates.' },
+function mapAudit(row) {
+  return {
+    id: String(row.id),
+    createdAt: row.created_at,
+    eventType: row.action,
+    category: auditCategory(row),
+    action: row.action_label || row.action,
+    actorName: row.actor_name || (row.actor_type === 'system' ? 'System' : row.actor_type === 'api_key' ? 'API key' : 'Unknown'),
+    actorId: row.actor_profile_id || row.actor_api_key_id || row.actor_type,
+    ipAddress: maskIp(row.ip_address),
+    outcome: row.metadata?.outcome || 'success',
+    target: row.metadata?.target || [row.entity_type, row.entity_id].filter(Boolean).join(' · ') || 'Platform',
+    changes: auditChangeList(row.changes),
+    note: row.metadata?.note || '',
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    metadata: row.metadata || {},
   };
-  const ALERT_PREFERENCES = Object.fromEntries(Object.entries(ALERT_PREFERENCE_RULES).map(([key, rule]) => [key, {
-    enabled: true,
-    inApp: true,
-    email: key === 'system_maintenance',
-    ...(rule.threshold ? { [rule.threshold.field]: rule.threshold.defaultValue } : {}),
-    ...(rule.secondaryThreshold ? { [rule.secondaryThreshold.field]: rule.secondaryThreshold.defaultValue } : {}),
-  }]));
-  const ADMIN_SETTINGS_KEY = 'pg-admin-preferences';
-  const DEFAULT_ADMIN_SETTINGS = { timeZone: 'Asia/Dhaka', dateFormat: 'medium', defaultRange: '30d' };
-  const ADMIN_SETTINGS_OPTIONS = {
-    timeZones: [
-      { value: 'Asia/Dhaka', label: 'Dhaka (UTC+06:00)' },
-      { value: 'UTC', label: 'Coordinated Universal Time (UTC)' },
-      { value: 'Asia/Singapore', label: 'Singapore (UTC+08:00)' },
-    ],
-    dateFormats: [
-      { value: 'medium', label: 'Nov 25, 2026 · 14:32' },
-      { value: 'numeric', label: '25/11/2026 · 14:32' },
-      { value: 'iso', label: '2026-11-25 · 14:32' },
-    ],
-    ranges: [
-      { value: '7d', label: 'Last 7 days' },
-      { value: '30d', label: 'Last 30 days' },
-      { value: '90d', label: 'Last 90 days' },
-    ],
-  };
+}
 
-  const SEARCH_INDEX = [
-    { type: 'Merchant', label: 'Alpha Store', page: 'merchants' },
-    { type: 'Merchant', label: 'Daraz Express', page: 'merchants' },
-    { type: 'Merchant', label: 'Shohoz Tickets', page: 'merchants' },
-    { type: 'Rule', label: 'High Value Rule', page: 'routing' },
-    { type: 'Rule', label: 'Low Latency Fallback', page: 'routing' },
-    { type: 'Page', label: 'Financial Management & Settlement Monitoring', page: 'finance' },
-    { type: 'Page', label: 'Refund & Dispute Management', page: 'refunds' },
-    { type: 'Provider', label: 'bKash', page: 'providers' },
-    { type: 'Provider', label: 'Nagad', page: 'providers' },
-    { type: 'Provider', label: 'Rocket', page: 'providers' },
-    { type: 'Provider', label: 'Visa', page: 'providers' },
-    { type: 'Provider', label: 'Mastercard', page: 'providers' },
-    { type: 'Transaction', label: 'TXN-8F21A9 · ৳ 2,500 · Rahim Ahmed', page: 'transactions' },
-    { type: 'Transaction', label: 'TXN-77C0D2 · ৳ 87,000 · failed', page: 'transactions' },
-    { type: 'Page', label: 'Audit Logs', page: 'audit' },
-    { type: 'Page', label: 'Notification & Alert Management', page: 'alerts' },
-    { type: 'Page', label: 'My Admin Profile', page: 'profile' },
-    { type: 'Page', label: 'System Monitor', page: 'monitor' },
-    { type: 'Page', label: 'Settings', page: 'settings' },
-  ];
+const AUDIT_SELECT = 'id,created_at,action,action_label,actor_type,actor_name,actor_profile_id,actor_api_key_id,entity_type,entity_id,changes,metadata,ip_address';
 
-  function minutesAgo(m) { return new Date(Date.now() - m * 60000).toISOString(); }
+/* ---------- reference data ---------- */
+const PROVIDER_SELECT = 'id,code,name,brand_color,fee_percent,fee_fixed_minor,min_amount_minor,max_amount_minor,is_active,sort_order,config,health_status,uptime_30d,success_rate_24h,avg_latency_ms,last_health_check_at,integration_status,payment_method_id,payment_methods(code,name),created_at';
 
-  function distribute(total, count, seed) {
-    const random = seeded(seed);
-    const weights = Array.from({ length: count }, (_, i) => 0.8 + random() * 0.4 + (i / Math.max(1, count - 1)) * 0.08);
-    const weightTotal = weights.reduce((sum, weight) => sum + weight, 0);
-    const values = weights.map((weight) => Math.floor(total * weight / weightTotal));
-    let remaining = total - values.reduce((sum, value) => sum + value, 0);
-    for (let i = 0; remaining > 0; i = (i + 1) % count, remaining--) values[i]++;
-    return values;
+function providerRows() {
+  return cached('providers:rows', 15000, () => rows(supabase.from('payment_providers').select(PROVIDER_SELECT).order('sort_order').order('id')));
+}
+function paymentMethods() {
+  return cached('ref:methods', 300000, () => rows(supabase.from('payment_methods').select('id,code,name').order('sort_order')));
+}
+async function providerMap() {
+  const list = await providerRows();
+  return new Map(list.map((provider) => [provider.id, provider]));
+}
+function merchantRows() {
+  return cached('merchants:rows', 10000, () => fetchAll(() => supabase.from('merchants')
+    .select('id,merchant_code,business_name,industry,contact_name,email,phone,trade_license_no,kyc_status,status,mode,approved_at,suspended_reason,created_at,merchant_members(role,status,profiles!merchant_members_profile_id_fkey(full_name,email))')
+    .is('deleted_at', null).order('created_at', { ascending: false })));
+}
+async function merchantNames() {
+  const list = await merchantRows();
+  return new Map(list.map((merchant) => [merchant.id, merchant.business_name]));
+}
+
+/** Lightweight transaction rows for analytics over the last `days` days. */
+const TX_LITE = 'id,public_id,merchant_id,provider_id,payment_method_id,status,amount_minor,fee_minor,refunded_minor,currency,created_at,paid_at,merchant_order_ref,provider_reference,customer_id,payer_account_masked,settlement_id';
+function txWindow(days) {
+  return cached(`tx:window:${days}`, 15000, () => fetchAll(() => supabase.from('transactions')
+    .select(TX_LITE).gte('created_at', isoDaysAgo(days)).order('created_at', { ascending: false })));
+}
+function txAllLite() {
+  return cached('tx:all', 20000, () => fetchAll(() => supabase.from('transactions')
+    .select('merchant_id,provider_id,status,amount_minor,created_at').order('created_at', { ascending: false })));
+}
+
+/* ---------- providers ---------- */
+function providerStats(txs) {
+  const stats = new Map();
+  txs.forEach((tx) => {
+    if (!tx.provider_id) return;
+    const s = stats.get(tx.provider_id) || { count: 0, paid: 0, failed: 0, volume: 0 };
+    s.count += 1;
+    if (PAID.includes(tx.status)) { s.paid += 1; s.volume += Number(tx.amount_minor) || 0; }
+    if (FAILED.includes(tx.status)) s.failed += 1;
+    stats.set(tx.provider_id, s);
+  });
+  return stats;
+}
+
+function providerHealth(provider, stat) {
+  if (provider.health_status && provider.last_health_check_at) {
+    return { online: 'online', degraded: 'degraded', down: 'offline', maintenance: 'degraded' }[provider.health_status] || 'unknown';
   }
+  const decided = stat ? stat.paid + stat.failed : 0;
+  if (decided < 3) return 'unknown';
+  const rate = stat.paid / decided;
+  return rate >= 0.9 ? 'online' : rate >= 0.7 ? 'degraded' : 'offline';
+}
 
-  /* Mock series distribute period totals across chart points for coherent summaries. */
-  function buildSeries(range) {
-    const cfg = {
-      week: { points: 7, step: 1, stats: KPIS['7d'], seed: 7 },
-      month: { points: 30, step: 1, stats: KPIS['30d'], seed: 30 },
-      quarter: { points: 13, step: 7, stats: KPIS['90d'], seed: 90 },
-    }[range] || { points: 30, step: 1, stats: KPIS['30d'], seed: 30 };
-    const { points, step, stats, seed } = cfg;
-    const counts = {
-      successful: distribute(stats.successfulTransactions, points, seed),
-      failed: distribute(stats.failedTransactions, points, seed + 1),
-      pending: distribute(stats.pendingTransactions, points, seed + 2),
-      volume: distribute(stats.totalVolume, points, seed + 3),
+function mapProvider(provider, stat, logs = []) {
+  const config = provider.config || {};
+  const decided = stat ? stat.paid + stat.failed : 0;
+  const successRate = decided ? pct(stat.paid, decided) : (provider.success_rate_24h != null ? Number(provider.success_rate_24h) : null);
+  return {
+    id: String(provider.id),
+    code: provider.code,
+    name: provider.name,
+    type: METHOD_TYPE[provider.payment_methods?.code] || 'wallet',
+    methodCode: provider.payment_methods?.code || '',
+    status: providerHealth(provider, stat),
+    isEnabled: Boolean(provider.is_active),
+    integrationStatus: provider.integration_status || 'pending',
+    uptime: provider.uptime_30d != null ? Number(provider.uptime_30d) : null,
+    successRate,
+    failureRate: successRate == null ? null : round1(100 - successRate),
+    avgLatencyMs: provider.avg_latency_ms != null ? Number(provider.avg_latency_ms) : null,
+    transactionCount: stat?.count || 0,
+    transactionVolume: major(stat?.volume || 0),
+    credentialsConfigured: provider.integration_status === 'available',
+    apiBaseUrl: config.api_base_url || '',
+    transactionLimit: provider.max_amount_minor != null ? major(provider.max_amount_minor) : null,
+    minimumAmount: provider.min_amount_minor != null ? major(provider.min_amount_minor) : null,
+    dailyLimit: config.daily_limit_minor != null ? major(config.daily_limit_minor) : null,
+    priority: config.routing_priority === 'primary' ? 'primary' : 'fallback',
+    fallbackProviderId: config.fallback_provider_id ? String(config.fallback_provider_id) : '',
+    feePercent: Number(provider.fee_percent) || 0,
+    feeFixed: major(provider.fee_fixed_minor),
+    brandColor: provider.brand_color || '',
+    lastHealthCheckAt: provider.last_health_check_at,
+    logs,
+  };
+}
+
+async function providerLogs() {
+  return cached('providers:logs', 15000, async () => {
+    const [audits, attempts] = await Promise.all([
+      rows(supabase.from('audit_logs').select(AUDIT_SELECT).eq('entity_type', 'provider').order('created_at', { ascending: false }).limit(200)),
+      rows(supabase.from('payment_attempts').select('provider_id,status,failure_message,created_at,verified_at')
+        .in('status', ['failed', 'error', 'succeeded']).gte('created_at', isoDaysAgo(7)).order('created_at', { ascending: false }).limit(300)),
+    ]);
+    const byProvider = new Map();
+    const push = (id, log) => {
+      const key = String(id);
+      if (!byProvider.has(key)) byProvider.set(key, []);
+      byProvider.get(key).push(log);
     };
-    const start = new Date();
-    start.setHours(12, 0, 0, 0);
-    start.setDate(start.getDate() - (points - 1) * step);
-    return Array.from({ length: points }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(start.getDate() + i * step);
-      const label = range === 'week'
-        ? d.toLocaleDateString('en-US', { weekday: 'short' })
-        : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    audits.forEach((row) => push(row.entity_id, { at: row.created_at, level: 'info', message: row.action_label || row.action }));
+    attempts.forEach((attempt) => {
+      if (!attempt.provider_id) return;
+      if (attempt.status === 'succeeded') {
+        const ms = attempt.verified_at ? new Date(attempt.verified_at) - new Date(attempt.created_at) : null;
+        push(attempt.provider_id, { at: attempt.verified_at || attempt.created_at, level: 'success', message: `Payment verified${ms != null && ms >= 0 ? ` · ${Math.round(ms / 1000)} s end-to-end` : ''}` });
+      } else {
+        push(attempt.provider_id, { at: attempt.created_at, level: attempt.status === 'error' ? 'error' : 'warning', message: `Payment attempt ${attempt.status}${attempt.failure_message ? ` · ${attempt.failure_message}` : ''}` });
+      }
+    });
+    byProvider.forEach((list) => list.sort((a, b) => new Date(b.at) - new Date(a.at)));
+    return byProvider;
+  });
+}
+
+async function providerRecords() {
+  const [list, txs, logs] = await Promise.all([providerRows(), txWindow(30), providerLogs()]);
+  const stats = providerStats(txs);
+  const records = list.map((provider) => mapProvider(provider, stats.get(provider.id), (logs.get(String(provider.id)) || []).slice(0, 20)));
+  registerRoutingProviders(records);
+  return records;
+}
+
+async function updateProviderConfig(id, patch, extra = {}) {
+  const current = (await providerRows()).find((provider) => provider.id === Number(id));
+  if (!current) throw new Error(`Provider not found: ${id}`);
+  const config = { ...(current.config || {}), ...patch };
+  Object.keys(config).forEach((key) => { if (config[key] === null || config[key] === '') delete config[key]; });
+  await one(supabase.from('payment_providers').update({ config, ...extra }).eq('id', Number(id)));
+}
+
+async function applyPriorityRoutes(routes) {
+  const records = await providerRecords();
+  for (const route of routes) {
+    const group = records.filter((provider) => provider.type === route.type);
+    for (const provider of group) {
+      const isPrimary = provider.id === String(route.primaryProviderId);
+      const wantFallback = isPrimary ? (route.fallbackProviderId ? Number(route.fallbackProviderId) : null) : null;
+      if (provider.priority === (isPrimary ? 'primary' : 'fallback') && String(provider.fallbackProviderId || '') === String(wantFallback || '')) continue;
+      await updateProviderConfig(provider.id, { routing_priority: isPrimary ? 'primary' : 'fallback', fallback_provider_id: wantFallback });
+    }
+  }
+  invalidate('providers');
+  return records;
+}
+
+/* ---------- merchants ---------- */
+const MERCHANT_PERMISSION_DEFAULTS = ['view_transactions', 'accept_payments', 'issue_refunds', 'manage_webhooks'];
+
+function merchantUiStatus(status) {
+  return status === 'closed' ? 'rejected' : status;
+}
+
+async function merchantContextData() {
+  return cached('merchants:context', 15000, async () => {
+    const [policies, keys, txs, failedHooks] = await Promise.all([
+      getSettingsByPrefix('merchant_policy.'),
+      rows(supabase.from('api_keys').select('merchant_id').eq('status', 'active')),
+      txAllLite(),
+      rows(supabase.from('webhook_deliveries').select('merchant_id').in('status', ['failed', 'abandoned']).gte('created_at', isoDaysAgo(1)).limit(1000)),
+    ]);
+    const policy = new Map(policies.map((row) => [row.key.slice('merchant_policy.'.length), row.value || {}]));
+    const keyed = new Set(keys.map((row) => row.merchant_id));
+    const failing = new Set(failedHooks.map((row) => row.merchant_id).filter(Boolean));
+    const perf = new Map();
+    txs.forEach((tx) => {
+      const p = perf.get(tx.merchant_id) || { transactions: 0, paid: 0, failed: 0, volume: 0 };
+      p.transactions += 1;
+      if (PAID.includes(tx.status)) { p.paid += 1; p.volume += Number(tx.amount_minor) || 0; }
+      if (FAILED.includes(tx.status)) p.failed += 1;
+      perf.set(tx.merchant_id, p);
+    });
+    return { policy, keyed, failing, perf };
+  });
+}
+
+function mapMerchant(row, ctx) {
+  const owner = (row.merchant_members || []).find((member) => member.role === 'owner' && member.status === 'active')
+    || (row.merchant_members || [])[0];
+  const policy = ctx.policy.get(row.id) || {};
+  const perf = ctx.perf.get(row.id) || { transactions: 0, paid: 0, failed: 0, volume: 0 };
+  const status = merchantUiStatus(row.status);
+  const integrationStatus = status === 'suspended' || status === 'rejected' ? 'disconnected'
+    : ctx.failing.has(row.id) ? 'attention'
+      : perf.transactions > 0 ? 'connected'
+        : ctx.keyed.has(row.id) ? 'pending' : 'not_started';
+  return {
+    id: row.id,
+    code: row.merchant_code,
+    name: row.business_name,
+    category: row.industry || 'Not specified',
+    owner: owner?.profiles?.full_name || row.contact_name || owner?.profiles?.email || '—',
+    email: row.email,
+    phone: row.phone || '—',
+    businessId: row.trade_license_no || row.merchant_code,
+    joinedAt: dayKey(row.created_at),
+    status,
+    applicationStatus: row.status === 'closed' ? 'rejected' : row.status === 'pending' && !row.approved_at ? 'pending' : 'approved',
+    verificationStatus: row.kyc_status === 'verified' ? 'verified' : 'pending',
+    kycStatus: row.kyc_status,
+    mode: row.mode,
+    integrationStatus,
+    transactionLimit: policy.transactionLimit ?? '',
+    dailyLimit: policy.dailyLimit ?? '',
+    permissions: Array.isArray(policy.permissions) ? policy.permissions : MERCHANT_PERMISSION_DEFAULTS,
+    performance: { transactions: perf.transactions, volume: major(perf.volume), successRate: pct(perf.paid, perf.paid + perf.failed) },
+    transactions: [],
+  };
+}
+
+async function merchantRecords() {
+  const [list, ctx] = await Promise.all([merchantRows(), merchantContextData()]);
+  return list.map((row) => mapMerchant(row, ctx));
+}
+
+/* ---------- transactions ---------- */
+const TX_SELECT = 'id,public_id,merchant_id,provider_id,status,amount_minor,fee_minor,refunded_minor,currency,environment,created_at,paid_at,failed_at,merchant_order_ref,provider_reference,failure_code,failure_message,payer_account_masked,card_brand,card_last4,description,merchants(business_name),payment_providers(code,name),payment_methods(code,name),customers(full_name,phone,email)';
+
+function mapTransaction(tx) {
+  const providerName = tx.payment_providers?.name || '';
+  return {
+    id: tx.public_id,
+    uuid: tx.id,
+    merchantId: tx.merchant_id,
+    merchantName: tx.merchants?.business_name || '—',
+    providerId: tx.provider_id ? String(tx.provider_id) : '',
+    providerCode: tx.payment_providers?.code || '',
+    providerName: providerName || 'Not selected',
+    amount: major(tx.amount_minor),
+    fee: major(tx.fee_minor),
+    refundedAmount: major(tx.refunded_minor),
+    currency: tx.currency || 'BDT',
+    status: uiTxStatus(tx.status),
+    dbStatus: tx.status,
+    environment: tx.environment,
+    paymentMethod: providerName || tx.payment_methods?.name || 'Not selected',
+    createdAt: tx.created_at,
+    reference: tx.merchant_order_ref || '—',
+    customer: tx.customers?.full_name || tx.customers?.email || '—',
+    customerPhone: maskPhone(tx.customers?.phone) || tx.payer_account_masked || '—',
+    duplicateGroup: '',
+    failureReason: tx.failure_message || (tx.status === 'cancelled' ? 'Payment cancelled' : ''),
+    providerReference: tx.provider_reference || '',
+  };
+}
+
+const EVENT_NOTES = {
+  'payment.created': 'Payment request received',
+  'payment.succeeded': 'Provider confirmed payment',
+  'payment.attempt_failed': 'Payment attempt failed',
+  'payment.cancelled': 'Payment cancelled',
+  'payment.expired': 'Payment session expired',
+  'refund.succeeded': 'Refund completed',
+  'refund.failed': 'Refund failed',
+};
+
+/* ---------- refunds ---------- */
+const REFUND_REASON = { requested_by_customer: 'Requested by customer', duplicate: 'Duplicate payment', fraudulent: 'Fraudulent payment', other: 'Other' };
+const REFUND_SELECT = 'id,public_id,merchant_id,transaction_id,environment,amount_minor,currency,reason,note,status,provider_reference,failure_message,requested_by,processed_at,created_at,updated_at,merchants(business_name),transactions(public_id,provider_id,amount_minor,refunded_minor,status,payment_providers(name),customers(full_name,email))';
+
+function refundAuditByEntity(audits) {
+  const map = new Map();
+  audits.forEach((row) => {
+    const key = String(row.entity_id);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(row);
+  });
+  map.forEach((list) => list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at)));
+  return map;
+}
+
+function mapRefund(refund, audits = []) {
+  const decisions = audits.filter((row) => row.action === 'refund.decision.approve' || row.action === 'refund.decision.reject');
+  const lastDecision = decisions[decisions.length - 1];
+  let status = { pending: 'requested', processing: 'processing', succeeded: 'completed', failed: 'failed', cancelled: 'rejected', rejected: 'rejected' }[refund.status] || 'requested';
+  if (status === 'requested' && lastDecision?.action === 'refund.decision.approve') status = 'approved';
+  const disputeRows = audits.filter((row) => String(row.action).startsWith('refund.dispute.'));
+  const lastDispute = disputeRows[disputeRows.length - 1];
+  const history = [{ at: refund.created_at, actor: refund.requested_by ? 'Merchant' : 'System', action: 'Refund requested', note: refund.note || REFUND_REASON[refund.reason] || 'Refund requested' }];
+  audits.forEach((row) => history.push({ at: row.created_at, actor: row.actor_name || 'Admin', action: row.action_label || row.action, note: row.metadata?.note || '' }));
+  if (refund.processed_at && !audits.some((row) => row.action === 'refund.decision.complete')) {
+    history.push({ at: refund.processed_at, actor: 'System', action: refund.status === 'failed' ? 'Refund failed' : 'Refund completed', note: refund.failure_message || (refund.provider_reference ? `Provider reference ${refund.provider_reference}` : 'Provider confirmed refund') });
+  }
+  history.sort((a, b) => new Date(a.at) - new Date(b.at));
+  return {
+    id: refund.public_id,
+    uuid: refund.id,
+    transactionId: refund.transactions?.public_id || '—',
+    transactionUuid: refund.transaction_id,
+    merchantId: refund.merchant_id,
+    merchantName: refund.merchants?.business_name || '—',
+    providerName: refund.transactions?.payment_providers?.name || '—',
+    customer: refund.transactions?.customers?.full_name || refund.transactions?.customers?.email || '—',
+    amount: major(refund.amount_minor),
+    currency: refund.currency || 'BDT',
+    reason: refund.note ? `${REFUND_REASON[refund.reason] || 'Refund'} · ${refund.note}` : (REFUND_REASON[refund.reason] || 'Refund'),
+    status,
+    dbStatus: refund.status,
+    requestedAt: refund.created_at,
+    dispute: lastDispute
+      ? { status: lastDispute.action.slice('refund.dispute.'.length), reason: lastDispute.metadata?.note || '' }
+      : { status: 'none', reason: '' },
+    notes: audits.filter((row) => row.action === 'refund.investigation.note_added').map((row) => ({ at: row.created_at, actor: row.actor_name || 'Admin', text: row.metadata?.note || '' })),
+    history,
+  };
+}
+
+async function refundRecords() {
+  return cached('refunds:list', 8000, async () => {
+    const [list, audits] = await Promise.all([
+      fetchAll(() => supabase.from('refunds').select(REFUND_SELECT).order('created_at', { ascending: false }), { max: 5000 }),
+      fetchAll(() => supabase.from('audit_logs').select(AUDIT_SELECT).eq('entity_type', 'refund').order('created_at', { ascending: false }), { max: 5000 }),
+    ]);
+    const byEntity = refundAuditByEntity(audits);
+    return list.map((refund) => mapRefund(refund, byEntity.get(refund.id) || []));
+  });
+}
+
+async function refundByPublicId(id) {
+  const row = await one(supabase.from('refunds').select(REFUND_SELECT).eq('public_id', id).maybeSingle());
+  if (!row) throw new Error(`Refund not found: ${id}`);
+  return row;
+}
+
+async function reloadRefund(id) {
+  invalidate('refunds');
+  const row = await refundByPublicId(id);
+  const audits = await rows(supabase.from('audit_logs').select(AUDIT_SELECT).eq('entity_type', 'refund').eq('entity_id', row.id).order('created_at'));
+  return mapRefund(row, audits);
+}
+
+async function syncTransactionRefundTotals(transactionId) {
+  const [tx, refunds] = await Promise.all([
+    one(supabase.from('transactions').select('id,amount_minor,status').eq('id', transactionId).maybeSingle()),
+    rows(supabase.from('refunds').select('amount_minor').eq('transaction_id', transactionId).eq('status', 'succeeded')),
+  ]);
+  if (!tx) return;
+  const total = refunds.reduce((sum, refund) => sum + Number(refund.amount_minor), 0);
+  if (!['succeeded', 'partially_refunded', 'refunded'].includes(tx.status)) return;
+  const status = total <= 0 ? 'succeeded' : total >= Number(tx.amount_minor) ? 'refunded' : 'partially_refunded';
+  await one(supabase.from('transactions').update({ refunded_minor: Math.min(total, Number(tx.amount_minor)), status }).eq('id', tx.id));
+}
+
+/* ---------- risk ---------- */
+const RISK_TYPE_FROM_DB = {
+  multiple_failures: 'repeated_failed_transactions',
+  suspicious_transaction: 'unusual_transaction_amount',
+  velocity_breach: 'unusual_transaction_frequency',
+  unusual_activity: 'suspicious_merchant_activity',
+  blacklist_hit: 'suspicious_merchant_activity',
+  chargeback_risk: 'possible_duplicate_payment',
+  geo_mismatch: 'unusual_login_attempts',
+};
+const RISK_TITLES = {
+  repeated_failed_transactions: 'Repeated failed transactions',
+  possible_duplicate_payment: 'Possible duplicate payment',
+  unusual_transaction_amount: 'Unusual transaction amount',
+  unusual_transaction_frequency: 'Unusual transaction frequency',
+  suspicious_merchant_activity: 'Suspicious merchant activity',
+  unusual_login_attempts: 'Unusual login attempts',
+};
+const RISK_RECOMMENDATION = {
+  repeated_failed_transactions: 'Review the failed attempts and confirm whether retries are expected before contacting the merchant.',
+  possible_duplicate_payment: 'Check provider settlement records and the transaction lifecycle before deciding whether a customer was charged twice.',
+  unusual_transaction_amount: 'Verify the order and compare it against the merchant’s transaction and settlement history.',
+  unusual_transaction_frequency: 'Review the linked activity and contact the merchant if this pattern is not expected.',
+  suspicious_merchant_activity: 'Review the merchant profile, recent transactions and integration status before taking account action.',
+  unusual_login_attempts: 'Verify the account owner through the approved support process and review authentication logs.',
+};
+
+function evidenceList(evidence) {
+  if (!evidence) return [];
+  if (Array.isArray(evidence)) return evidence.map(String);
+  if (Array.isArray(evidence.items)) return evidence.items.map(String);
+  return Object.entries(evidence)
+    .filter(([key]) => !['signature', 'ui_type', 'recommendation', 'payment_method', 'source'].includes(key))
+    .map(([key, value]) => `${key.replace(/_/g, ' ')}: ${typeof value === 'object' ? JSON.stringify(value) : value}`);
+}
+
+let lastRiskScan = 0;
+/** Detects risk signals in recent real transactions and files them as risk_alerts (deduplicated). */
+async function scanRiskSignals() {
+  if (Date.now() - lastRiskScan < 120000) return;
+  lastRiskScan = Date.now();
+  try {
+    const [txs, existing, providers, names] = await Promise.all([
+      fetchAll(() => supabase.from('transactions').select('id,public_id,merchant_id,status,amount_minor,created_at,merchant_order_ref,payer_account_masked,customer_id,provider_id,failure_message')
+        .gte('created_at', isoDaysAgo(30)).order('created_at', { ascending: true }), { max: 20000 }),
+      rows(supabase.from('risk_alerts').select('evidence').gte('created_at', isoDaysAgo(45)).limit(5000)),
+      providerMap(),
+      merchantNames(),
+    ]);
+    const seen = new Set(existing.map((alert) => alert.evidence?.signature).filter(Boolean));
+    const recentCutoff = Date.now() - 7 * DAY;
+    const candidates = [];
+    const add = (alert) => { if (!seen.has(alert.evidence.signature)) { seen.add(alert.evidence.signature); candidates.push(alert); } };
+    const method = (tx) => providers.get(tx.provider_id)?.name || 'Not selected';
+    const group = (list, keyFn) => list.reduce((map, tx) => {
+      const key = keyFn(tx);
+      if (!key) return map;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(tx);
+      return map;
+    }, new Map());
+    const recent = txs.filter((tx) => new Date(tx.created_at).getTime() >= recentCutoff);
+
+    // 1. Repeated failures for the same order/customer within 15 minutes.
+    group(recent.filter((tx) => FAILED.includes(tx.status)), (tx) => {
+      const who = tx.merchant_order_ref || tx.customer_id || tx.payer_account_masked;
+      return who ? `${tx.merchant_id}|${who}` : null;
+    }).forEach((list) => {
+      for (let i = 0; i + 2 < list.length; i += 1) {
+        const span = new Date(list[i + 2].created_at) - new Date(list[i].created_at);
+        if (span <= 15 * 60000) {
+          const windowTx = list.filter((tx) => Math.abs(new Date(tx.created_at) - new Date(list[i].created_at)) <= 15 * 60000);
+          const last = windowTx[windowTx.length - 1];
+          add({
+            type: 'multiple_failures', severity: windowTx.length >= 5 ? 'high' : 'medium', title: RISK_TITLES.repeated_failed_transactions,
+            description: 'Multiple payment attempts for the same order or customer failed in a short period.',
+            merchant_id: last.merchant_id, transaction_id: last.id, amount_minor: last.amount_minor,
+            evidence: {
+              signature: `fail:${list[i].id}`, ui_type: 'repeated_failed_transactions', payment_method: method(last), source: 'admin-dashboard-scan',
+              items: [
+                `${windowTx.length} failed attempts within ${Math.max(1, Math.round(span / 60000))} minutes${last.merchant_order_ref ? ` for order ${last.merchant_order_ref}` : ''}.`,
+                `Transactions: ${windowTx.slice(0, 5).map((tx) => tx.public_id).join(', ')}.`,
+                last.failure_message ? `Latest failure: ${last.failure_message}.` : 'No provider failure message was recorded.',
+              ],
+            },
+          });
+          break;
+        }
+      }
+    });
+
+    // 2. Possible duplicate payments: several paid transactions for the same order and amount.
+    group(recent.filter((tx) => PAID.includes(tx.status) && tx.merchant_order_ref), (tx) => `${tx.merchant_id}|${tx.merchant_order_ref}|${tx.amount_minor}`)
+      .forEach((list) => {
+        if (list.length < 2) return;
+        const last = list[list.length - 1];
+        add({
+          type: 'suspicious_transaction', severity: 'high', title: RISK_TITLES.possible_duplicate_payment,
+          description: `${list.length} successful payments share the merchant order reference ${last.merchant_order_ref} and amount.`,
+          merchant_id: last.merchant_id, transaction_id: last.id, amount_minor: last.amount_minor,
+          evidence: {
+            signature: `dup:${list.map((tx) => tx.id).sort().join(',')}`, ui_type: 'possible_duplicate_payment', payment_method: method(last), source: 'admin-dashboard-scan',
+            items: [`Transactions ${list.map((tx) => tx.public_id).join(', ')} match order ${last.merchant_order_ref}.`, `Each payment is BDT ${major(last.amount_minor).toLocaleString('en-IN')}.`, 'Confirm with the provider whether the customer was charged more than once.'],
+          },
+        });
+      });
+
+    // 3. Unusual amounts: ≥10× the merchant's 30-day median paid amount (min. 5 samples).
+    group(txs.filter((tx) => PAID.includes(tx.status)), (tx) => tx.merchant_id).forEach((list) => {
+      if (list.length < 5) return;
+      const amounts = list.map((tx) => Number(tx.amount_minor)).sort((a, b) => a - b);
+      const median = amounts[Math.floor(amounts.length / 2)];
+      list.filter((tx) => new Date(tx.created_at).getTime() >= recentCutoff && Number(tx.amount_minor) >= median * 10 && Number(tx.amount_minor) >= 1000000)
+        .forEach((tx) => add({
+          type: 'suspicious_transaction', severity: Number(tx.amount_minor) >= median * 25 ? 'high' : 'medium', title: RISK_TITLES.unusual_transaction_amount,
+          description: 'Transaction amount is substantially above this merchant’s recent typical range.',
+          merchant_id: tx.merchant_id, transaction_id: tx.id, amount_minor: tx.amount_minor,
+          evidence: {
+            signature: `amt:${tx.id}`, ui_type: 'unusual_transaction_amount', payment_method: method(tx), source: 'admin-dashboard-scan',
+            items: [`Amount is BDT ${major(tx.amount_minor).toLocaleString('en-IN')}.`, `That is ${round1(Number(tx.amount_minor) / median)}× the merchant’s 30-day median (BDT ${major(median).toLocaleString('en-IN')}).`],
+          },
+        }));
+    });
+
+    // 4. Unusual frequency: more than 5 attempts from the same payer within 10 minutes.
+    group(recent, (tx) => (tx.payer_account_masked || tx.customer_id ? `${tx.merchant_id}|${tx.payer_account_masked || tx.customer_id}` : null)).forEach((list) => {
+      for (let i = 0; i + 5 < list.length; i += 1) {
+        if (new Date(list[i + 5].created_at) - new Date(list[i].created_at) <= 10 * 60000) {
+          const last = list[i + 5];
+          add({
+            type: 'velocity_breach', severity: 'medium', title: RISK_TITLES.unusual_transaction_frequency,
+            description: 'Transaction attempts from one customer are arriving more frequently than usual.',
+            merchant_id: last.merchant_id, transaction_id: last.id, amount_minor: last.amount_minor,
+            evidence: {
+              signature: `freq:${list[i].id}`, ui_type: 'unusual_transaction_frequency', payment_method: method(last), source: 'admin-dashboard-scan',
+              items: ['6 or more attempts observed within 10 minutes.', `Transactions: ${list.slice(i, i + 6).map((tx) => tx.public_id).join(', ')}.`, `Merchant: ${names.get(last.merchant_id) || last.merchant_id}.`],
+            },
+          });
+          break;
+        }
+      }
+    });
+
+    if (candidates.length) {
+      await one(supabase.from('risk_alerts').insert(candidates.slice(0, 25).map((alert) => ({ ...alert, status: 'open' }))));
+      invalidate('risk');
+    }
+  } catch (error) {
+    console.error('Risk signal scan failed', error);
+  }
+}
+
+async function riskRecords() {
+  return cached('risk:list', 8000, async () => {
+    await scanRiskSignals();
+    const [alerts, audits, providers] = await Promise.all([
+      fetchAll(() => supabase.from('risk_alerts')
+        .select('id,alert_ref,type,severity,status,title,description,transaction_id,merchant_id,amount_minor,evidence,resolved_at,resolution_note,created_at,updated_at,merchants(business_name),transactions(public_id,provider_id)')
+        .order('created_at', { ascending: false }), { max: 5000 }),
+      rows(supabase.from('audit_logs').select(AUDIT_SELECT).eq('entity_type', 'risk_alert').order('created_at').limit(2000)),
+      providerMap(),
+    ]);
+    const reviews = new Map();
+    audits.forEach((row) => {
+      const key = String(row.entity_id);
+      if (!reviews.has(key)) reviews.set(key, []);
+      reviews.get(key).push({ at: row.created_at, actor: row.actor_name || 'Admin', previousStatus: row.metadata?.previousStatus || '', status: row.metadata?.status || '', note: row.metadata?.note || '' });
+    });
+    return alerts.map((alert) => {
+      const type = alert.evidence?.ui_type || RISK_TYPE_FROM_DB[alert.type] || 'suspicious_merchant_activity';
+      const history = reviews.get(alert.id) || [];
+      return {
+        id: alert.alert_ref,
+        uuid: alert.id,
+        type,
+        dbType: alert.type,
+        title: alert.title || RISK_TITLES[type],
+        severity: alert.severity,
+        status: alert.status === 'escalated' ? 'investigating' : alert.status,
+        createdAt: alert.created_at,
+        merchantId: alert.merchant_id || '',
+        merchantName: alert.merchants?.business_name || 'Platform',
+        transactionId: alert.transactions?.public_id || '',
+        amount: alert.amount_minor ? major(alert.amount_minor) : 0,
+        paymentMethod: alert.evidence?.payment_method || providers.get(alert.transactions?.provider_id)?.name || '—',
+        summary: alert.description || alert.title,
+        evidence: evidenceList(alert.evidence),
+        recommendation: alert.evidence?.recommendation || RISK_RECOMMENDATION[type],
+        review: history[history.length - 1] || (alert.resolution_note ? { at: alert.resolved_at, actor: 'Admin', status: alert.status, note: alert.resolution_note } : null),
+        reviewHistory: history,
+      };
+    });
+  });
+}
+
+/* ---------- admin users ---------- */
+const PERMISSION_LABEL_FALLBACK = (code) => code.replace(/[._]/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+
+async function accessOptions() {
+  return cached('admins:options', 60000, async () => {
+    const [roles, permissions, links] = await Promise.all([
+      rows(supabase.from('roles').select('id,name,display_name').order('created_at')),
+      rows(supabase.from('permissions').select('id,code,description').order('code')),
+      rows(supabase.from('role_permissions').select('role_id,permission_id')),
+    ]);
+    const codeById = new Map(permissions.map((permission) => [permission.id, permission.code]));
+    const rolePermissions = {};
+    roles.forEach((role) => {
+      rolePermissions[role.display_name] = role.name === 'super_admin'
+        ? permissions.map((permission) => permission.code)
+        : links.filter((link) => link.role_id === role.id).map((link) => codeById.get(link.permission_id)).filter(Boolean);
+    });
+    return {
+      roles: roles.map((role) => role.display_name),
+      roleRows: roles,
+      permissions: permissions.map((permission) => ({ key: permission.code, label: permission.description || PERMISSION_LABEL_FALLBACK(permission.code) })),
+      rolePermissions,
+    };
+  });
+}
+
+async function adminRows() {
+  return rows(supabase.from('admin_users')
+    .select('profile_id,status,last_login_ip,locked_until,deleted_at,created_at,role_id,roles(name,display_name),profiles(full_name,email,phone,avatar_url,job_title,last_login_at)')
+    .is('deleted_at', null));
+}
+
+async function loginHistory(profileIds) {
+  if (!profileIds.length) return new Map();
+  const data = await rows(supabase.from('audit_logs').select(AUDIT_SELECT)
+    .in('actor_profile_id', profileIds).in('action', ['auth.login', 'auth.logout'])
+    .order('created_at', { ascending: false }).limit(300));
+  const map = new Map();
+  data.forEach((row) => {
+    if (!map.has(row.actor_profile_id)) map.set(row.actor_profile_id, []);
+    const list = map.get(row.actor_profile_id);
+    if (list.length >= 10) return;
+    list.push({
+      at: row.created_at,
+      location: row.metadata?.timeZone || 'Not recorded',
+      ipAddress: row.ip_address || '—',
+      device: row.metadata?.device || deviceLabel(row.user_agent || ''),
+      outcome: row.action === 'auth.login' ? 'Success · signed in' : 'Success · signed out',
+      twoFactor: Boolean(row.metadata?.aal2),
+    });
+  });
+  return map;
+}
+
+function mapAdmin(row, access, history, options) {
+  const role = row.roles?.display_name || 'Admin';
+  return {
+    id: row.profile_id,
+    name: row.profiles?.full_name || row.profiles?.email || 'Admin',
+    email: row.profiles?.email || '',
+    role,
+    roleName: row.roles?.name || '',
+    jobTitle: row.profiles?.job_title || '',
+    phone: row.profiles?.phone || '',
+    avatarDataUrl: row.profiles?.avatar_url || '',
+    status: row.status === 'active' ? 'active' : 'inactive',
+    dbStatus: row.status,
+    invitationStatus: row.status === 'invited' ? 'pending' : 'accepted',
+    twoFactorEnabled: Boolean(access.twoFactorEnabled),
+    twoFactorRequired: Boolean(access.twoFactorRequired),
+    requireApprovedNetwork: Boolean(access.requireApprovedNetwork),
+    allowedIpRanges: Array.isArray(access.allowedIpRanges) ? access.allowedIpRanges : [],
+    permissions: options.rolePermissions[role] || [],
+    lastLoginAt: row.profiles?.last_login_at || null,
+    createdAt: row.created_at,
+    loginHistory: history || [],
+  };
+}
+
+async function adminRecords() {
+  return cached('admins:list', 8000, async () => {
+    const [list, accessRows, options] = await Promise.all([adminRows(), getSettingsByPrefix('admin_access.'), accessOptions()]);
+    const access = new Map(accessRows.map((row) => [row.key.slice('admin_access.'.length), row.value || {}]));
+    const history = await loginHistory(list.map((row) => row.profile_id));
+    return list.map((row) => mapAdmin(row, access.get(row.profile_id) || {}, history.get(row.profile_id), options));
+  });
+}
+
+async function myTwoFactorEnrolled() {
+  try {
+    const { data } = await supabase.auth.mfa.listFactors();
+    return Boolean(data?.totp?.some((factor) => factor.status === 'verified'));
+  } catch {
+    return false;
+  }
+}
+
+function validIpRange(value) {
+  const [address, prefix] = String(value).split('/');
+  const octets = address.split('.');
+  return octets.length === 4
+    && octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
+    && (prefix === undefined || (/^\d{1,2}$/.test(prefix) && Number(prefix) <= 32));
+}
+
+/* ---------- preferences ---------- */
+const LOCAL_PREFS_KEY = 'pg-admin-preferences';
+const DEFAULT_ADMIN_SETTINGS = { timeZone: 'Asia/Dhaka', dateFormat: 'medium', defaultRange: '30d' };
+const ADMIN_SETTINGS_OPTIONS = {
+  timeZones: [
+    { value: 'Asia/Dhaka', label: 'Dhaka (UTC+06:00)' },
+    { value: 'UTC', label: 'Coordinated Universal Time (UTC)' },
+    { value: 'Asia/Singapore', label: 'Singapore (UTC+08:00)' },
+  ],
+  dateFormats: [
+    { value: 'medium', label: 'Nov 25, 2026 · 14:32' },
+    { value: 'numeric', label: '25/11/2026 · 14:32' },
+    { value: 'iso', label: '2026-11-25 · 14:32' },
+  ],
+  ranges: [
+    { value: '7d', label: 'Last 7 days' },
+    { value: '30d', label: 'Last 30 days' },
+    { value: '90d', label: 'Last 90 days' },
+  ],
+};
+
+const ALERT_PREFERENCE_RULES = {
+  merchant_registration: { label: 'New merchant registration', description: 'Notify when a merchant submits a registration application.' },
+  provider_downtime: { label: 'Provider downtime', description: 'Alert when a payment provider remains unavailable.', threshold: { field: 'thresholdMinutes', label: 'Downtime before alert', unit: 'minutes', min: 1, max: 1440, step: 1, defaultValue: 5 } },
+  transaction_failure: { label: 'High transaction failure rate', description: 'Alert when failures exceed the rate across a minimum transaction sample.', threshold: { field: 'thresholdPercent', label: 'Failure rate', unit: '%', min: 1, max: 100, step: 0.1, defaultValue: 5 }, secondaryThreshold: { field: 'minimumTransactions', label: 'Minimum transactions', unit: 'transactions', min: 1, max: 10000, step: 1, defaultValue: 20 } },
+  suspicious_activity: { label: 'Suspicious activity', description: 'Alert when risk activity reaches the configured score.', threshold: { field: 'minimumRiskScore', label: 'Minimum risk score', unit: '/ 100', min: 1, max: 100, step: 1, defaultValue: 75 } },
+  failed_settlement: { label: 'Failed settlement', description: 'Alert when a settlement fails and meets the minimum amount.', threshold: { field: 'minimumAmount', label: 'Minimum settlement amount', unit: 'BDT', min: 0, max: 100000000, step: 100, defaultValue: 0 } },
+  reconciliation_mismatch: { label: 'Reconciliation mismatch', description: 'Alert when unmatched or mismatched records meet the amount threshold.', threshold: { field: 'minimumAmount', label: 'Minimum mismatch amount', unit: 'BDT', min: 0, max: 100000000, step: 100, defaultValue: 1000 } },
+  refund_status: { label: 'Refund status', description: 'Notify when a refund is approved, rejected, completed, or fails.' },
+  system_maintenance: { label: 'System maintenance', description: 'Notify about scheduled maintenance and service-impacting updates.' },
+};
+const DEFAULT_ALERT_PREFERENCES = Object.fromEntries(Object.entries(ALERT_PREFERENCE_RULES).map(([key, rule]) => [key, {
+  enabled: true,
+  inApp: true,
+  email: key === 'system_maintenance',
+  ...(rule.threshold ? { [rule.threshold.field]: rule.threshold.defaultValue } : {}),
+  ...(rule.secondaryThreshold ? { [rule.secondaryThreshold.field]: rule.secondaryThreshold.defaultValue } : {}),
+}]));
+
+async function alertPreferences() {
+  const ctx = await adminContext();
+  const saved = await getSetting(`alert_preferences.${ctx.userId}`, {});
+  const preferences = {};
+  Object.keys(ALERT_PREFERENCE_RULES).forEach((key) => { preferences[key] = { ...DEFAULT_ALERT_PREFERENCES[key], ...(saved?.[key] || {}) }; });
+  return preferences;
+}
+
+/* ---------- notifications (derived from live data) ---------- */
+const READ_KEY = 'pg.admin.notifications.read';
+const readSet = () => { try { return new Set(JSON.parse(localStorage.getItem(READ_KEY) || '[]')); } catch { return new Set(); } };
+const saveReadSet = (set) => { try { localStorage.setItem(READ_KEY, JSON.stringify([...set].slice(-500))); } catch { /* storage full */ } };
+
+async function buildNotifications() {
+  const ctx = await adminContext();
+  const prefs = await alertPreferences();
+  const [alerts, pendingMerchants, dayTx, providers, settlements, pendingRefunds, batches, stored] = await Promise.all([
+    rows(supabase.from('risk_alerts').select('id,alert_ref,severity,title,created_at').in('status', ['open', 'investigating']).order('created_at', { ascending: false }).limit(200)),
+    rows(supabase.from('merchants').select('id,business_name,created_at').eq('status', 'pending').is('deleted_at', null).order('created_at', { ascending: false }).limit(20)),
+    rows(supabase.from('transactions').select('status,created_at').gte('created_at', isoDaysAgo(1)).limit(5000)),
+    providerRows(),
+    rows(supabase.from('settlements').select('id,settlement_ref,net_minor,status,updated_at').in('status', ['failed', 'on_hold']).order('updated_at', { ascending: false }).limit(20)),
+    rows(supabase.from('refunds').select('id,public_id,status,created_at,updated_at').in('status', ['pending', 'failed']).order('created_at', { ascending: false }).limit(20)),
+    getSettingsByPrefix('reconciliation.batch.'),
+    rows(supabase.from('notifications').select('id,category,level,title,link_url,read_at,created_at,recipient_profile_id')
+      .eq('audience', 'admin').or(`recipient_profile_id.is.null,recipient_profile_id.eq.${ctx.userId}`)
+      .order('created_at', { ascending: false }).limit(50)),
+  ]);
+  const read = readSet();
+  const list = [];
+  const push = (item) => list.push({ ...item, read: read.has(item.id) });
+
+  const severe = alerts.filter((alert) => alert.severity === 'high' || alert.severity === 'critical');
+  const scoreThreshold = Number(prefs.suspicious_activity.minimumRiskScore) || 75;
+  const flagged = scoreThreshold >= 50 ? severe : alerts;
+  if (flagged.length) {
+    push({ id: `risk-${flagged[0].id}-${flagged.length}`, category: 'suspicious_activity', title: `${flagged.length} ${scoreThreshold >= 50 ? 'high-severity ' : ''}risk alert${flagged.length === 1 ? '' : 's'} need${flagged.length === 1 ? 's' : ''} review`, createdAt: flagged[0].created_at, level: 'danger', page: 'risk' });
+  }
+  pendingMerchants.forEach((merchant) => push({ id: `merchant-${merchant.id}`, category: 'merchant_registration', title: `New merchant application received · ${merchant.business_name}`, createdAt: merchant.created_at, level: 'info', page: 'merchants' }));
+
+  const decided = dayTx.filter((tx) => PAID.includes(tx.status) || FAILED.includes(tx.status));
+  const failedCount = dayTx.filter((tx) => FAILED.includes(tx.status)).length;
+  const failureRate = pct(failedCount, decided.length);
+  if (decided.length >= (Number(prefs.transaction_failure.minimumTransactions) || 20) && failureRate >= (Number(prefs.transaction_failure.thresholdPercent) || 5)) {
+    const latestFailed = dayTx.filter((tx) => FAILED.includes(tx.status)).sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+    push({ id: `failure-rate-${dayKey(Date.now())}`, category: 'transaction_failure', title: `Transaction failure rate is ${failureRate}% over the last 24 hours`, createdAt: latestFailed?.created_at || nowIso(), level: 'danger', page: 'transactions' });
+  }
+  const downMinutes = Number(prefs.provider_downtime.thresholdMinutes) || 5;
+  providers.filter((provider) => provider.is_active && provider.last_health_check_at && ['down', 'degraded'].includes(provider.health_status)
+    && Date.now() - new Date(provider.last_health_check_at) >= 0 && (provider.health_status === 'degraded' || Date.now() - new Date(provider.last_health_check_at) >= downMinutes * 60000))
+    .forEach((provider) => push({ id: `provider-${provider.id}-${provider.health_status}`, category: 'provider_downtime', title: `${provider.name} provider is ${provider.health_status === 'down' ? 'unavailable' : 'degraded'}`, createdAt: provider.last_health_check_at, level: 'warning', page: 'monitor' }));
+  const minSettlement = toMinor(prefs.failed_settlement.minimumAmount || 0);
+  settlements.filter((settlement) => Number(settlement.net_minor) >= minSettlement)
+    .forEach((settlement) => push({ id: `settlement-${settlement.id}-${settlement.status}`, category: 'failed_settlement', title: `Settlement ${settlement.settlement_ref} is ${settlement.status === 'failed' ? 'failed' : 'on hold'}`, createdAt: settlement.updated_at, level: 'danger', page: 'finance' }));
+  batches.forEach((row) => {
+    const batch = row.value || {};
+    const pending = Object.values(batch.summary || {}).length ? batch.summary.pendingReview : null;
+    if (pending) push({ id: `recon-${batch.id}-${pending}`, category: 'reconciliation_mismatch', title: `Provider statement ${batch.filename || batch.id} has ${pending} unreviewed exception${pending === 1 ? '' : 's'}`, createdAt: batch.importedAt || row.updated_at, level: 'warning', page: 'reconciliation' });
+  });
+  pendingRefunds.forEach((refund) => push({ id: `refund-${refund.id}-${refund.status}`, category: 'refund_status', title: refund.status === 'failed' ? `Refund ${refund.public_id} failed and needs review` : `Refund ${refund.public_id} needs review`, createdAt: refund.updated_at || refund.created_at, level: refund.status === 'failed' ? 'warning' : 'info', page: 'refunds' }));
+  const CATEGORY_FROM_DB = { risk: 'suspicious_activity', security: 'suspicious_activity', refund: 'refund_status', payout: 'failed_settlement', gateway: 'provider_downtime', payment_failed: 'transaction_failure', system: 'system_maintenance' };
+  stored.forEach((row) => list.push({
+    id: `db-${row.id}`, dbId: row.id, category: CATEGORY_FROM_DB[row.category] || 'system_maintenance', title: row.title, createdAt: row.created_at,
+    level: row.level === 'error' ? 'danger' : row.level === 'warning' ? 'warning' : 'info',
+    read: Boolean(row.read_at) || read.has(`db-${row.id}`),
+    page: (row.link_url || '').replace(/^#/, '') || 'alerts',
+  }));
+  return list
+    .filter((item) => prefs[item.category]?.enabled !== false && prefs[item.category]?.inApp !== false)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+}
+
+/* ---------- reconciliation ---------- */
+function buildReconciliationBatch(batch, providerTxs) {
+  const records = Array.isArray(batch.records) ? batch.records : [];
+  const reviews = batch.reviews || {};
+  const dates = records.map((record) => Date.parse(record.settledAt)).filter(Number.isFinite);
+  const from = dates.length ? Math.min(...dates) - 3 * DAY : Date.parse(batch.importedAt) - 30 * DAY;
+  const to = dates.length ? Math.max(...dates) + DAY : Date.parse(batch.importedAt);
+  const transactions = providerTxs.filter((tx) => {
+    const at = Date.parse(tx.created_at);
+    return at >= from && at <= to;
+  });
+  const referenceCounts = records.reduce((counts, record) => {
+    const key = record.providerReference || record.transactionId;
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    return counts;
+  }, new Map());
+  const seen = new Set();
+  const matched = new Set();
+  const internal = (tx) => ({ id: tx.public_id, amount: major(tx.amount_minor), status: uiTxStatus(tx.status), reference: tx.merchant_order_ref || '—' });
+  const providerRows = records.map((record, index) => {
+    const key = record.providerReference || record.transactionId;
+    const tx = record.providerReference
+      ? providerTxs.find((item) => item.provider_reference === record.providerReference) || (record.transactionId && providerTxs.find((item) => item.public_id === record.transactionId))
+      : providerTxs.find((item) => item.public_id === record.transactionId);
+    if (tx) matched.add(tx.id);
+    const duplicate = Boolean(key && referenceCounts.get(key) > 1 && seen.has(key));
+    if (key) seen.add(key);
+    const exceptionType = duplicate ? 'duplicate'
+      : !tx ? 'missing_internal'
+        : toMinor(record.amount) !== Number(tx.amount_minor) ? 'amount_mismatch' : 'matched';
+    const id = `${batch.id}-provider-${index + 1}`;
+    return {
+      id, source: 'provider',
+      providerReference: record.providerReference || '', transactionId: record.transactionId || tx?.public_id || '',
+      amount: Number(record.amount), currency: record.currency || 'BDT', providerStatus: record.status || 'settled', settledAt: record.settledAt || '',
+      internalTransaction: tx ? internal(tx) : null,
+      exceptionType, reviewStatus: reviews[id] ? 'reviewed' : 'open', review: reviews[id] || null,
+    };
+  });
+  const missingRows = transactions
+    .filter((tx) => PAID.includes(tx.status) && !matched.has(tx.id))
+    .map((tx) => {
+      const id = `${batch.id}-internal-${tx.public_id}`;
+      return {
+        id, source: 'internal', providerReference: tx.provider_reference || '', transactionId: tx.public_id,
+        amount: major(tx.amount_minor), currency: tx.currency || 'BDT', providerStatus: '', settledAt: '',
+        internalTransaction: internal(tx), exceptionType: 'missing_provider',
+        reviewStatus: reviews[id] ? 'reviewed' : 'open', review: reviews[id] || null,
+      };
+    });
+  const allRows = [...providerRows, ...missingRows];
+  const exceptionCount = allRows.filter((row) => row.exceptionType !== 'matched').length;
+  const pendingReviewCount = allRows.filter((row) => row.exceptionType !== 'matched' && row.reviewStatus !== 'reviewed').length;
+  return {
+    id: batch.id, providerId: String(batch.providerId), providerName: batch.providerName, filename: batch.filename, importedAt: batch.importedAt,
+    records,
+    recordCount: records.length,
+    matchedCount: allRows.filter((row) => row.exceptionType === 'matched').length,
+    exceptionCount,
+    pendingReviewCount,
+    status: pendingReviewCount ? 'review_required' : 'reconciled',
+    rows: allRows,
+  };
+}
+
+async function reconciliationBatches() {
+  const settings = await getSettingsByPrefix('reconciliation.batch.');
+  const batches = settings.map((row) => row.value).filter((batch) => batch && batch.id);
+  const providerIds = [...new Set(batches.map((batch) => Number(batch.providerId)))];
+  const txs = providerIds.length
+    ? await fetchAll(() => supabase.from('transactions').select('id,public_id,provider_id,status,amount_minor,currency,created_at,merchant_order_ref,provider_reference').in('provider_id', providerIds).order('created_at', { ascending: false }), { max: 20000 })
+    : [];
+  return batches
+    .map((batch) => buildReconciliationBatch(batch, txs.filter((tx) => tx.provider_id === Number(batch.providerId))))
+    .sort((a, b) => new Date(b.importedAt) - new Date(a.importedAt));
+}
+
+async function saveBatchSummary(batchId) {
+  const raw = await getSetting(`reconciliation.batch.${batchId}`);
+  if (!raw) return null;
+  const built = (await reconciliationBatches()).find((batch) => batch.id === batchId);
+  if (built) {
+    raw.summary = { matched: built.matchedCount, exceptions: built.exceptionCount, pendingReview: built.pendingReviewCount };
+    await putSetting(`reconciliation.batch.${batchId}`, raw, 'Provider statement imported for reconciliation');
+  }
+  return built;
+}
+
+/* ---------- finance ---------- */
+function providerFeeEstimate(provider, amountMinor) {
+  if (!provider) return 0;
+  return Math.round(amountMinor * (Number(provider.fee_percent) || 0) / 100) + (Number(provider.fee_fixed_minor) || 0);
+}
+
+/* ---------- system health ---------- */
+function healthFromRate(errorRate, avgMs) {
+  if (errorRate >= 5 || avgMs >= 3000) return 'red';
+  if (errorRate >= 1 || avgMs >= 1200) return 'yellow';
+  return 'green';
+}
+const SERVICE_HEALTH = { operational: 'green', degraded: 'yellow', maintenance: 'yellow', partial_outage: 'red', major_outage: 'red' };
+
+/* ======================================================================
+   Public API — same method names and DTO shapes the pages already use.
+   ====================================================================== */
+const DataService = {
+  isDemoMode() { return false; },
+
+  /* ----- dashboard analytics ----- */
+  async getKpis(range = '30d') {
+    const days = rangeDays(range);
+    const [txs, refunds, openRisk] = await Promise.all([
+      txWindow(days),
+      count(supabase.from('refunds').select('id', { count: 'exact', head: true }).gte('created_at', isoDaysAgo(days))),
+      count(supabase.from('risk_alerts').select('id', { count: 'exact', head: true }).in('status', ['open', 'investigating'])),
+    ]);
+    const paid = txs.filter((tx) => PAID.includes(tx.status));
+    const failed = txs.filter((tx) => FAILED.includes(tx.status));
+    const pending = txs.filter((tx) => OPEN.includes(tx.status));
+    const spark = (fn) => {
+      const buckets = Array(13).fill(0);
+      const span = days * DAY;
+      txs.forEach((tx) => {
+        const index = 12 - Math.floor((Date.now() - new Date(tx.created_at)) / (span / 13));
+        if (index >= 0 && index < 13) buckets[index] += fn(tx);
+      });
+      return buckets;
+    };
+    return {
+      totalTransactions: txs.length,
+      successfulTransactions: paid.length,
+      failedTransactions: failed.length,
+      pendingTransactions: pending.length,
+      totalVolume: major(paid.reduce((sum, tx) => sum + Number(tx.amount_minor), 0)),
+      totalRefunds: refunds,
+      successRate: pct(paid.length, paid.length + failed.length),
+      totalRevenue: major(paid.reduce((sum, tx) => sum + Number(tx.fee_minor || 0), 0)),
+      riskAlerts: openRisk,
+      sparks: {
+        totalTransactions: spark(() => 1),
+        successRate: spark((tx) => (PAID.includes(tx.status) ? 1 : 0)),
+        totalRevenue: spark((tx) => (PAID.includes(tx.status) ? major(tx.fee_minor) : 0)),
+        riskAlerts: Array(13).fill(0),
+      },
+    };
+  },
+
+  async getTransactionSeries(period = 'month') {
+    const cfg = { week: { points: 7, step: 1 }, month: { points: 30, step: 1 }, quarter: { points: 13, step: 7 } }[period] || { points: 30, step: 1 };
+    const txs = await txWindow(cfg.points * cfg.step + 1);
+    const today = Date.parse(`${dayKey(Date.now())}T00:00:00Z`);
+    const series = Array.from({ length: cfg.points }, (_, i) => {
+      const d = new Date(today - (cfg.points - 1 - i) * cfg.step * DAY);
       return {
         date: d.toISOString().slice(0, 10),
-        label,
-        successful: counts.successful[i],
-        failed: counts.failed[i],
-        pending: counts.pending[i],
-        volume: counts.volume[i],
+        label: period === 'week'
+          ? d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })
+          : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }),
+        successful: 0, failed: 0, pending: 0, volume: 0,
       };
     });
-  }
+    txs.forEach((tx) => {
+      const daysAgo = Math.round((today - Date.parse(`${dayKey(tx.created_at)}T00:00:00Z`)) / DAY);
+      const index = cfg.points - 1 - Math.floor(daysAgo / cfg.step);
+      if (index < 0 || index >= cfg.points) return;
+      const point = series[index];
+      if (PAID.includes(tx.status)) { point.successful += 1; point.volume += major(tx.amount_minor); }
+      else if (FAILED.includes(tx.status)) point.failed += 1;
+      else point.pending += 1;
+    });
+    series.forEach((point) => { point.volume = Math.round(point.volume * 100) / 100; });
+    return series;
+  },
 
-  function buildReconciliationBatch(batch) {
-    const transactions = TRANSACTIONS.filter((transaction) => transaction.providerId === batch.providerId);
-    const referenceCounts = batch.records.reduce((counts, record) => {
-      const key = record.providerReference || record.transactionId;
-      if (key) counts.set(key, (counts.get(key) || 0) + 1);
-      return counts;
-    }, new Map());
-    const seenReferences = new Set();
-    const matchedTransactions = new Set();
-    const providerRows = batch.records.map((record, index) => {
-      const matchKey = record.providerReference || record.transactionId;
-      const transaction = record.providerReference
-        ? transactions.find((item) => item.providerReference === record.providerReference)
-        : transactions.find((item) => item.id === record.transactionId);
-      if (transaction) matchedTransactions.add(transaction.id);
-      const duplicate = Boolean(matchKey && referenceCounts.get(matchKey) > 1 && seenReferences.has(matchKey));
-      if (matchKey) seenReferences.add(matchKey);
-      const exceptionType = duplicate ? 'duplicate'
-        : !transaction ? 'missing_internal'
-          : Math.round(Number(record.amount) * 100) !== Math.round(Number(transaction.amount) * 100) ? 'amount_mismatch' : 'matched';
+  async getPaymentMethodDistribution(range = '30d') {
+    const [txs, providers] = await Promise.all([txWindow(rangeDays(range)), providerMap()]);
+    const counts = new Map();
+    txs.forEach((tx) => { if (tx.provider_id) counts.set(tx.provider_id, (counts.get(tx.provider_id) || 0) + 1); });
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([id, total], index) => {
+        const provider = providers.get(id);
+        return { code: provider?.code || String(id), name: provider?.name || `Provider ${id}`, color: provider?.brand_color || PALETTE[index % PALETTE.length], count: total };
+      });
+  },
+
+  async getDailyActivity() {
+    const series = await DataService.getTransactionSeries('week');
+    return series.map((day) => ({ date: day.date, label: day.label, total: day.successful + day.failed + day.pending }));
+  },
+
+  /* ----- providers ----- */
+  async getProviders() {
+    return (await providerRecords()).filter((provider) => provider.isEnabled);
+  },
+  getProviderRecords() { return providerRecords(); },
+  async getProvider(id) {
+    const provider = (await providerRecords()).find((item) => item.id === String(id));
+    if (!provider) throw new Error(`Provider not found: ${id}`);
+    return provider;
+  },
+  async saveProvider(id, changes) {
+    const input = { ...changes };
+    const credentials = input.credentials || {};
+    delete input.credentials;
+    if (Object.values(credentials).some((value) => typeof value === 'string' && value.trim())) {
+      throw new Error('Provider API credentials are stored server-side only (Supabase secrets or the provider_credentials table via the service role). They are never saved from the browser.');
+    }
+    const limitMinor = input.transactionLimit ? toMinor(input.transactionLimit) : null;
+    if (!id) {
+      const methods = await paymentMethods();
+      const method = methods.find((item) => item.code === TYPE_METHOD[input.type]);
+      if (!method) throw new Error('Choose a valid provider type');
+      const created = await one(supabase.from('payment_providers').insert({
+        code: clean(input.code).toLowerCase(), name: clean(input.name), payment_method_id: method.id,
+        is_active: false, integration_status: 'pending', health_status: null,
+        max_amount_minor: limitMinor,
+        config: { ...(input.apiBaseUrl ? { api_base_url: input.apiBaseUrl } : {}), ...(input.dailyLimit ? { daily_limit_minor: toMinor(input.dailyLimit) } : {}), routing_priority: 'fallback' },
+        sort_order: 900,
+      }).select('id,name').single());
+      await recordAudit({
+        action: 'provider.configuration.created', label: 'Added payment provider configuration', category: 'provider',
+        entityType: 'provider', entityId: created.id, target: `${created.name} · ${input.code}`,
+        changes: diffChanges({}, { name: input.name, type: input.type, transactionLimit: input.transactionLimit ?? null, dailyLimit: input.dailyLimit ?? null }),
+      });
+      invalidate('providers');
+      return DataService.getProvider(created.id);
+    }
+    const previous = await DataService.getProvider(id);
+    if (input.isEnabled && !previous.isEnabled && !previous.credentialsConfigured) {
+      throw new Error(`${previous.name} has no live integration yet (integration status: ${previous.integrationStatus}). Configure it server-side before enabling.`);
+    }
+    const update = {};
+    if (input.name !== undefined) update.name = clean(input.name) || previous.name;
+    if (input.isEnabled !== undefined) update.is_active = Boolean(input.isEnabled);
+    if (input.transactionLimit !== undefined) update.max_amount_minor = limitMinor;
+    const configPatch = {};
+    if (input.apiBaseUrl !== undefined) configPatch.api_base_url = clean(input.apiBaseUrl) || null;
+    if (input.dailyLimit !== undefined) configPatch.daily_limit_minor = input.dailyLimit ? toMinor(input.dailyLimit) : null;
+    await updateProviderConfig(id, configPatch, update);
+    invalidate('providers');
+    const next = await DataService.getProvider(id);
+    const fields = Object.keys(input).filter((field) => field !== 'type' && field !== 'code');
+    await recordAudit({
+      action: 'provider.configuration.updated', label: input.isEnabled !== undefined && fields.length === 1 ? `${next.isEnabled ? 'Enabled' : 'Disabled'} payment provider` : 'Updated payment provider configuration',
+      category: 'provider', entityType: 'provider', entityId: id, target: `${next.name} · ${next.code}`,
+      changes: diffChanges(previous, next, fields),
+    });
+    return next;
+  },
+  async saveProviderRouting(routes) {
+    const before = await providerRecords();
+    await applyPriorityRoutes(routes);
+    const after = await providerRecords();
+    const nameOf = (list, id) => list.find((provider) => provider.id === String(id))?.name || '—';
+    await recordAudit({
+      action: 'routing.provider_priority.updated', label: 'Updated primary and fallback provider routing', category: 'routing',
+      entityType: 'routing', entityId: 'provider-priorities', target: 'Provider routing priorities',
+      changes: routes.flatMap((route) => {
+        const prevPrimary = before.find((provider) => provider.type === route.type && provider.priority === 'primary');
+        return [
+          { field: `${route.type} primary provider`, previousValue: prevPrimary?.name || '—', updatedValue: nameOf(after, route.primaryProviderId) },
+          { field: `${route.type} fallback provider`, previousValue: nameOf(before, prevPrimary?.fallbackProviderId), updatedValue: nameOf(after, route.fallbackProviderId) },
+        ];
+      }),
+    });
+    return { ok: true };
+  },
+
+  /* ----- smart routing ----- */
+  async getRoutingConfig() {
+    const [providers, ruleRows, autoFailover, decisionsRaw, txs, attempts] = await Promise.all([
+      providerRecords(),
+      rows(supabase.from('routing_rules').select('id,name,priority,status,fallback_enabled,routing_rule_conditions(field,operator,value),routing_rule_targets(provider_id,priority)')
+        .is('merchant_id', null).neq('status', 'inactive').order('priority')),
+      getSetting('routing.auto_failover', true),
+      rows(supabase.from('routing_decisions').select('id,created_at,decision_ms,selected_provider_id,transactions(public_id,amount_minor,status,provider_id)').order('created_at', { ascending: false }).limit(10)),
+      txWindow(30),
+      rows(supabase.from('payment_attempts').select('transaction_id,provider_id,status').gte('created_at', isoDaysAgo(30)).limit(10000)),
+    ]);
+    const byId = new Map(providers.map((provider) => [provider.id, provider]));
+    const byCode = new Map(providers.map((provider) => [provider.code, provider]));
+    const rules = ruleRows.map((rule) => {
+      const conditions = rule.routing_rule_conditions || [];
+      const targets = [...(rule.routing_rule_targets || [])].sort((a, b) => a.priority - b.priority);
+      const methodCondition = conditions.find((condition) => ['provider', 'payment_method', 'method'].includes(condition.field) && condition.operator === 'eq');
+      const minCondition = conditions.find((condition) => condition.field === 'amount' && ['gte', 'gt'].includes(condition.operator));
+      const maxCondition = conditions.find((condition) => condition.field === 'amount' && ['lte', 'lt'].includes(condition.operator));
+      const method = methodCondition && byCode.has(String(methodCondition.value)) ? String(methodCondition.value) : 'any';
       return {
-        id: `${batch.id}-provider-${index + 1}`,
-        source: 'provider',
-        providerReference: record.providerReference || '',
-        transactionId: record.transactionId || '',
-        amount: Number(record.amount),
-        currency: record.currency || 'BDT',
-        providerStatus: record.status || 'settled',
-        settledAt: record.settledAt || '',
-        internalTransaction: transaction ? { id: transaction.id, amount: transaction.amount, status: transaction.status, reference: transaction.reference } : null,
-        exceptionType,
-        reviewStatus: record.reviewStatus || 'open',
-        review: record.review || null,
+        id: rule.id,
+        name: rule.name,
+        method,
+        minAmount: minCondition ? major(minCondition.value) : 0,
+        maxAmount: maxCondition ? major(maxCondition.value) : null,
+        primaryProviderId: targets[0] ? String(targets[0].provider_id) : '',
+        fallbackProviderId: targets[1] ? String(targets[1].provider_id) : '',
       };
     });
-    const missingRows = transactions
-      .filter((transaction) => ['successful', 'refunded'].includes(transaction.status) && !matchedTransactions.has(transaction.id))
-      .map((transaction) => ({
-        id: `${batch.id}-internal-${transaction.id}`,
-        source: 'internal',
-        providerReference: transaction.providerReference || '',
-        transactionId: transaction.id,
-        amount: transaction.amount,
-        currency: transaction.currency || 'BDT',
-        providerStatus: '',
-        settledAt: '',
-        internalTransaction: { id: transaction.id, amount: transaction.amount, status: transaction.status, reference: transaction.reference },
-        exceptionType: 'missing_provider',
-        reviewStatus: transaction.reconciliationReviewStatus || 'open',
-        review: transaction.reconciliationReview || null,
-      }));
-    const rows = [...providerRows, ...missingRows];
-    const exceptionCount = rows.filter((row) => row.exceptionType !== 'matched').length;
-    const pendingReviewCount = rows.filter((row) => row.exceptionType !== 'matched' && row.reviewStatus !== 'reviewed').length;
-    return {
-      ...batch,
-      recordCount: batch.records.length,
-      matchedCount: rows.filter((row) => row.exceptionType === 'matched').length,
-      exceptionCount,
-      pendingReviewCount,
-      status: pendingReviewCount ? 'review_required' : 'reconciled',
-      rows,
+    const primaryByType = new Map(providers.filter((provider) => provider.priority === 'primary').map((provider) => [provider.type, provider.id]));
+    const routed = txs.filter((tx) => tx.provider_id);
+    const attemptsByTx = attempts.reduce((map, attempt) => {
+      if (!map.has(attempt.transaction_id)) map.set(attempt.transaction_id, new Set());
+      if (attempt.provider_id) map.get(attempt.transaction_id).add(attempt.provider_id);
+      return map;
+    }, new Map());
+    const failoverTx = routed.filter((tx) => (attemptsByTx.get(tx.id)?.size || 0) > 1);
+    const decidedRouted = routed.filter((tx) => PAID.includes(tx.status) || FAILED.includes(tx.status));
+    const decidedFailover = failoverTx.filter((tx) => PAID.includes(tx.status) || FAILED.includes(tx.status));
+    const isPrimary = (tx) => {
+      const provider = byId.get(String(tx.provider_id));
+      const primary = provider && primaryByType.get(provider.type);
+      return !primary || primary === provider.id;
     };
-  }
+    const outcome = (tx, selected, primary) => {
+      if (FAILED.includes(tx.status)) return 'Provider declined';
+      if (OPEN.includes(tx.status)) return 'Awaiting provider';
+      return selected === primary ? 'Primary selected' : 'Fallback selected';
+    };
+    const decisions = decisionsRaw.length
+      ? decisionsRaw.filter((row) => row.transactions).map((row) => {
+        const selected = byId.get(String(row.selected_provider_id || row.transactions.provider_id));
+        const primary = selected ? byId.get(primaryByType.get(selected.type)) || selected : null;
+        return { at: row.created_at, transactionId: row.transactions.public_id, method: selected?.name || '—', amount: major(row.transactions.amount_minor), primaryProvider: primary?.name || '—', selectedProvider: selected?.name || '—', outcome: outcome(row.transactions, selected?.name, primary?.name) };
+      })
+      : routed.slice(0, 10).map((tx) => {
+        const selected = byId.get(String(tx.provider_id));
+        const primary = selected ? byId.get(primaryByType.get(selected.type)) || selected : null;
+        return { at: tx.created_at, transactionId: tx.public_id, method: selected?.name || '—', amount: major(tx.amount_minor), primaryProvider: primary?.name || '—', selectedProvider: selected?.name || '—', outcome: outcome(tx, selected?.name, primary?.name) };
+      });
+    const decisionTimes = decisionsRaw.map((row) => Number(row.decision_ms)).filter(Number.isFinite);
+    return {
+      config: { autoFailover: autoFailover !== false, rules },
+      providers,
+      decisions,
+      analytics: {
+        routedTransactions: routed.length,
+        primarySelections: routed.filter(isPrimary).length,
+        failovers: failoverTx.length,
+        successRate: pct(decidedRouted.filter((tx) => PAID.includes(tx.status)).length, decidedRouted.length),
+        failoverSuccessRate: pct(decidedFailover.filter((tx) => PAID.includes(tx.status)).length, decidedFailover.length),
+        avgDecisionMs: decisionTimes.length ? Math.round(decisionTimes.reduce((a, b) => a + b, 0) / decisionTimes.length) : 0,
+      },
+    };
+  },
+  async saveRoutingConfig(changes) {
+    const providers = await providerRecords();
+    const byId = new Map(providers.map((provider) => [provider.id, provider]));
+    const enabled = new Set(providers.filter((provider) => provider.isEnabled).map((provider) => provider.id));
+    changes.priorityRoutes.forEach((route) => {
+      const primary = byId.get(String(route.primaryProviderId));
+      const fallback = route.fallbackProviderId ? byId.get(String(route.fallbackProviderId)) : null;
+      if (!primary?.isEnabled || primary.type !== route.type || (route.fallbackProviderId && (!fallback?.isEnabled || fallback.type !== route.type))) throw new Error('Provider priorities must use enabled providers of the same type');
+      if (route.fallbackProviderId && String(route.fallbackProviderId) === String(route.primaryProviderId)) throw new Error('Primary and fallback providers must be different');
+    });
+    changes.rules.forEach((rule) => {
+      if (!enabled.has(String(rule.primaryProviderId)) || (rule.fallbackProviderId && !enabled.has(String(rule.fallbackProviderId)))) throw new Error('Routing rules must use enabled providers');
+      if (rule.fallbackProviderId && rule.fallbackProviderId === rule.primaryProviderId) throw new Error('Primary and fallback providers must be different');
+      if (!Number.isFinite(rule.minAmount) || rule.minAmount < 0 || (rule.maxAmount !== null && (!Number.isFinite(rule.maxAmount) || rule.maxAmount < rule.minAmount))) throw new Error('Enter a valid routing amount range');
+    });
+    changes.providerLimits.forEach(({ transactionLimit, dailyLimit }) => {
+      if (!Number.isFinite(transactionLimit) || transactionLimit <= 0 || !Number.isFinite(dailyLimit) || dailyLimit < transactionLimit) throw new Error('Daily limits must be at least the per-transaction limit');
+    });
+    const before = await DataService.getRoutingConfig();
+    const ctx = await adminContext();
 
-  /* ---------- public API ---------- */
-  const DataService = {
-    isDemoMode() { return USE_MOCK; },
-    /** GET /dashboard/kpis?range=30d */
-    getKpis(range = '30d') {
-      return USE_MOCK ? delay({ ...KPIS[range], sparks: SPARKS }) : http('/dashboard/kpis', { range });
-    },
-    /** GET /providers/health */
-    getProviders() {
-      return USE_MOCK ? delay(PROVIDERS.filter((provider) => provider.isEnabled)) : http('/providers/health');
-    },
-    /** GET /providers */
-    getProviderRecords() {
-      return USE_MOCK ? delay(PROVIDERS) : http('/providers');
-    },
-    /** GET /providers/:id */
-    getProvider(id) {
-      if (!USE_MOCK) return http(`/providers/${encodeURIComponent(id)}`);
-      const provider = PROVIDERS.find((item) => item.id === id);
-      if (!provider) return Promise.reject(new Error(`Provider not found: ${id}`));
-      return delay(provider);
-    },
-    /** POST /providers or PATCH /providers/:id; secret values are never stored in mock state. */
-    saveProvider(id, changes) {
-      const endpoint = id ? `/providers/${encodeURIComponent(id)}` : '/providers';
-      const method = id ? 'PATCH' : 'POST';
-      if (!USE_MOCK) {
-        return fetch(API_BASE + endpoint, {
-          method, headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(changes),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: ${endpoint}`);
-          return res.json();
-        });
-      }
-      const input = structuredCloneSafe(changes);
-      const credentialInputs = input.credentials || {};
-      delete input.credentials;
-      const configured = Object.values(credentialInputs).some((value) => typeof value === 'string' && value.trim());
-      let provider;
-      const previous = id ? PROVIDERS.find((item) => item.id === id) : null;
-      const before = previous ? Object.fromEntries(Object.keys(input).map((field) => [field, structuredCloneSafe(previous[field] ?? null)])) : {};
-      if (id) {
-        provider = PROVIDERS.find((item) => item.id === id);
-        if (!provider) return Promise.reject(new Error(`Provider not found: ${id}`));
-        Object.assign(provider, input);
-      } else {
-        provider = {
-          id: `prv_${Date.now()}`, status: 'offline', isEnabled: false, uptime: 0,
-          successRate: 0, failureRate: 0, avgLatencyMs: 0, transactionCount: 0,
-          transactionVolume: 0, credentialsConfigured: false, priority: 'fallback',
-          fallbackProviderId: '', logs: [], ...input,
-        };
-        PROVIDERS.push(provider);
-      }
-      if (configured) provider.credentialsConfigured = true;
-      if (input.isEnabled !== undefined || input.apiBaseUrl || input.transactionLimit || input.dailyLimit || configured) {
-        provider.logs.unshift({
-          at: new Date().toISOString(), level: 'info',
-          message: configured ? 'Provider credentials updated' : 'Provider configuration updated',
-        });
-      }
-      const field = id ? 'Updated' : 'Added';
-      const after = Object.fromEntries(Object.keys(input).map((key) => [key, provider[key] ?? null]));
-      if (configured) {
-        before.credentialsConfigured = Boolean(previous?.credentialsConfigured);
-        after.credentialsConfigured = Boolean(provider.credentialsConfigured);
-      }
-      recordAudit({
-        eventType: id ? 'provider.configuration.updated' : 'provider.configuration.created',
-        category: 'provider', action: `${field} payment provider configuration`,
-        target: `${provider.name} · ${provider.id}`,
-        changes: auditChanges(before, after, [...Object.keys(input), ...(configured ? ['credentialsConfigured'] : [])]),
+    await putSetting('routing.auto_failover', Boolean(changes.autoFailover), 'Fail over to the fallback provider when the primary declines or is unavailable');
+    await applyPriorityRoutes(changes.priorityRoutes);
+    for (const limit of changes.providerLimits) {
+      const provider = byId.get(String(limit.id));
+      if (!provider) continue;
+      if (provider.transactionLimit === limit.transactionLimit && provider.dailyLimit === limit.dailyLimit) continue;
+      await updateProviderConfig(limit.id, { daily_limit_minor: toMinor(limit.dailyLimit) }, { max_amount_minor: toMinor(limit.transactionLimit) });
+    }
+    await one(supabase.from('routing_rules').delete().is('merchant_id', null));
+    for (const [index, rule] of changes.rules.entries()) {
+      const primary = byId.get(String(rule.primaryProviderId));
+      const label = rule.method === 'any' ? 'Any method' : (byId.get(String(rule.primaryProviderId)) && providers.find((provider) => provider.code === rule.method)?.name) || rule.method;
+      const inserted = await one(supabase.from('routing_rules').insert({
+        name: `${label} · ৳${rule.minAmount.toLocaleString('en-IN')}${rule.maxAmount == null ? '+' : `–${rule.maxAmount.toLocaleString('en-IN')}`}`.slice(0, 120),
+        description: `Route to ${primary?.name || 'primary'}${rule.fallbackProviderId ? ` with fallback ${byId.get(String(rule.fallbackProviderId))?.name}` : ''}`,
+        priority: (index + 1) * 10, strategy: 'priority', status: 'active', fallback_enabled: Boolean(changes.autoFailover),
+        created_by: ctx.userId, updated_by: ctx.userId,
+      }).select('id').single());
+      const conditions = [{ rule_id: inserted.id, field: 'amount', operator: 'gte', value: toMinor(rule.minAmount) }];
+      if (rule.maxAmount != null) conditions.push({ rule_id: inserted.id, field: 'amount', operator: 'lte', value: toMinor(rule.maxAmount) });
+      if (rule.method !== 'any') conditions.push({ rule_id: inserted.id, field: 'provider', operator: 'eq', value: rule.method });
+      await one(supabase.from('routing_rule_conditions').insert(conditions));
+      const targets = [{ rule_id: inserted.id, provider_id: Number(rule.primaryProviderId), priority: 1, weight: 100 }];
+      if (rule.fallbackProviderId) targets.push({ rule_id: inserted.id, provider_id: Number(rule.fallbackProviderId), priority: 2, weight: 100 });
+      await one(supabase.from('routing_rule_targets').insert(targets));
+    }
+    invalidate('providers');
+    const after = await DataService.getRoutingConfig();
+    const snapshot = (data) => ({
+      autoFailover: data.config.autoFailover,
+      rules: data.config.rules.map(({ method, minAmount, maxAmount, primaryProviderId, fallbackProviderId }) => ({ method, minAmount, maxAmount, primaryProviderId, fallbackProviderId })),
+      priorityRoutes: data.providers.filter((provider) => provider.priority === 'primary').map(({ type, id, fallbackProviderId }) => ({ type, primaryProviderId: id, fallbackProviderId })),
+      providerLimits: data.providers.map(({ id, transactionLimit, dailyLimit }) => ({ id, transactionLimit, dailyLimit })),
+    });
+    await recordAudit({
+      action: 'routing.configuration.updated', label: 'Updated smart routing configuration', category: 'routing',
+      entityType: 'routing', entityId: 'global', target: 'Routing rules and provider limits',
+      changes: diffChanges(snapshot(before), snapshot(after)),
+    });
+    return { ok: true };
+  },
+
+  /* ----- finance ----- */
+  async getFinancialData(filters = {}) {
+    const range = ['7d', '30d', '90d'].includes(filters.range) ? filters.range : '30d';
+    const days = rangeDays(range);
+    const [txs, providers, names, settlementRows, refunds] = await Promise.all([
+      txWindow(days),
+      providerMap(),
+      merchantNames(),
+      rows(supabase.from('settlements').select('id,settlement_ref,merchant_id,period_start,period_end,txn_count,gross_minor,fee_minor,refund_minor,net_minor,status,paid_at,created_at').gte('period_end', dayKey(Date.now() - days * DAY)).order('period_end', { ascending: false }).limit(1000)),
+      rows(supabase.from('refunds').select('amount_minor,status,created_at').eq('status', 'succeeded').gte('created_at', isoDaysAgo(days)).limit(10000)),
+    ]);
+    const paid = txs.filter((tx) => PAID.includes(tx.status));
+    const settlements = [];
+    const STL_STATUS = { paid: 'settled', processing: 'processing', scheduled: 'pending', failed: 'discrepancy', on_hold: 'discrepancy' };
+    settlementRows.forEach((row) => {
+      const payable = major(row.net_minor);
+      settlements.push({
+        id: row.settlement_ref, merchantId: row.merchant_id, merchantName: names.get(row.merchant_id) || '—',
+        providerId: '', providerName: 'All providers',
+        period: row.period_end, processedVolume: major(row.gross_minor), platformFee: major(row.fee_minor), providerFee: 0,
+        refundAmount: major(row.refund_minor), payableAmount: payable, status: STL_STATUS[row.status] || 'pending',
+        expectedAmount: payable, settledAmount: row.status === 'paid' ? payable : 0,
+        discrepancyReason: row.status === 'failed' ? 'Settlement payout failed; review the payout account and retry.' : row.status === 'on_hold' ? 'Settlement is on hold pending review.' : '',
       });
-      return delay(provider);
-    },
-    /** PATCH /providers/routing */
-    saveProviderRouting(routes) {
-      if (!USE_MOCK) {
-        return fetch(API_BASE + '/providers/routing', {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ routes }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /providers/routing`);
-          return res.json();
-        });
-      }
-      const previousRoutes = routes.map((route) => {
-        const primary = PROVIDERS.find((provider) => provider.type === route.type && provider.priority === 'primary');
-        return { type: route.type, primaryProviderId: primary?.id || '', fallbackProviderId: primary?.fallbackProviderId || '' };
+    });
+    // Paid transactions not yet attached to a settlement → pending payables per merchant × provider × day.
+    const groups = new Map();
+    paid.filter((tx) => !tx.settlement_id).forEach((tx) => {
+      const period = dayKey(tx.created_at);
+      const key = `${tx.merchant_id}|${tx.provider_id || 0}|${period}`;
+      const g = groups.get(key) || { merchantId: tx.merchant_id, providerId: tx.provider_id, period, gross: 0, fee: 0, providerFee: 0, refund: 0, count: 0 };
+      const amount = Number(tx.amount_minor);
+      const fee = Number(tx.fee_minor || 0);
+      g.gross += amount;
+      g.providerFee += Math.min(fee, providerFeeEstimate(providers.get(tx.provider_id), amount));
+      g.fee += fee;
+      g.refund += Number(tx.refunded_minor || 0);
+      g.count += 1;
+      groups.set(key, g);
+    });
+    groups.forEach((g) => {
+      const provider = providers.get(g.providerId);
+      const payable = major(g.gross - g.fee - g.refund);
+      settlements.push({
+        id: `PND-${g.period.replace(/-/g, '')}-${String(g.merchantId).slice(0, 4).toUpperCase()}-${g.providerId || 0}`,
+        merchantId: g.merchantId, merchantName: names.get(g.merchantId) || '—',
+        providerId: g.providerId ? String(g.providerId) : '', providerName: provider?.name || 'Not selected',
+        period: g.period, processedVolume: major(g.gross), platformFee: major(g.fee - g.providerFee), providerFee: major(g.providerFee),
+        refundAmount: major(g.refund), payableAmount: payable, status: 'pending', expectedAmount: payable, settledAmount: 0, discrepancyReason: '',
+        transactionCount: g.count,
       });
-      routes.forEach((route) => {
-        const primary = PROVIDERS.find((provider) => provider.id === route.primaryProviderId);
-        const fallback = PROVIDERS.find((provider) => provider.id === route.fallbackProviderId);
-        PROVIDERS.filter((provider) => provider.type === route.type).forEach((provider) => {
-          provider.priority = provider.id === route.primaryProviderId ? 'primary' : 'fallback';
-          if (provider.id === route.primaryProviderId) provider.fallbackProviderId = route.fallbackProviderId;
-        });
-        if (primary) primary.logs.unshift({ at: new Date().toISOString(), level: 'info', message: `Set as primary ${route.type.toUpperCase()} provider${fallback ? ` · fallback ${fallback.name}` : ''}` });
-      });
-      recordAudit({
-        eventType: 'routing.provider_priority.updated', category: 'routing',
-        action: 'Updated primary and fallback provider routing', target: 'Provider routing priorities',
-        changes: routes.flatMap((route) => {
-          const previous = previousRoutes.find((item) => item.type === route.type);
-          const primary = PROVIDERS.find((provider) => provider.id === route.primaryProviderId);
-          const fallback = PROVIDERS.find((provider) => provider.id === route.fallbackProviderId);
-          return [
-            { field: `${route.type} primary provider`, previousValue: PROVIDERS.find((provider) => provider.id === previous?.primaryProviderId)?.name || '—', updatedValue: primary?.name || '—' },
-            { field: `${route.type} fallback provider`, previousValue: PROVIDERS.find((provider) => provider.id === previous?.fallbackProviderId)?.name || '—', updatedValue: fallback?.name || '—' },
-          ];
-        }),
-      });
-      return delay({ ok: true });
-    },
-    /** GET /routing/config */
-    getRoutingConfig() {
-      if (!USE_MOCK) return http('/routing/config');
-      return delay({
-        config: ROUTING_CONFIG,
-        providers: PROVIDERS,
-        decisions: ROUTING_DECISIONS,
-        analytics: { routedTransactions: 128450, primarySelections: 125104, failovers: 826, successRate: 98.7, failoverSuccessRate: 91.4, avgDecisionMs: 18 },
-      });
-    },
-    /** PATCH /routing/config */
-    saveRoutingConfig(changes) {
-      if (!USE_MOCK) {
-        return fetch(API_BASE + '/routing/config', {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(changes),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /routing/config`);
-          return res.json();
-        });
-      }
-      const providerIds = new Set(PROVIDERS.filter((provider) => provider.isEnabled).map((provider) => provider.id));
-      const ruleIds = new Set();
-      changes.priorityRoutes.forEach((route) => {
-        const primary = PROVIDERS.find((provider) => provider.id === route.primaryProviderId);
-        const fallback = PROVIDERS.find((provider) => provider.id === route.fallbackProviderId);
-        if (!primary?.isEnabled || primary.type !== route.type || (route.fallbackProviderId && (!fallback?.isEnabled || fallback.type !== route.type))) {
-          throw new Error('Provider priorities must use enabled providers of the same type');
-        }
-        if (route.fallbackProviderId === route.primaryProviderId) throw new Error('Primary and fallback providers must be different');
-      });
-      changes.rules.forEach((rule) => {
-        if (ruleIds.has(rule.id)) throw new Error('Routing rule identifiers must be unique');
-        ruleIds.add(rule.id);
-        if (!providerIds.has(rule.primaryProviderId) || (rule.fallbackProviderId && !providerIds.has(rule.fallbackProviderId))) {
-          throw new Error('Routing rules must use enabled providers');
-        }
-        if (rule.fallbackProviderId === rule.primaryProviderId) throw new Error('Primary and fallback providers must be different');
-        const primary = PROVIDERS.find((provider) => provider.id === rule.primaryProviderId);
-        const fallback = PROVIDERS.find((provider) => provider.id === rule.fallbackProviderId);
-        if (rule.method !== 'any' && primary?.type !== rule.methodType) throw new Error('Primary provider is not compatible with this payment method');
-        if (rule.fallbackProviderId && rule.method !== 'any' && fallback?.type !== rule.methodType) throw new Error('Fallback provider is not compatible with this payment method');
-        if (!Number.isFinite(rule.minAmount) || rule.minAmount < 0 || (rule.maxAmount !== null && (!Number.isFinite(rule.maxAmount) || rule.maxAmount < rule.minAmount))) {
-          throw new Error('Enter a valid routing amount range');
-        }
-      });
-      changes.providerLimits.forEach(({ id, transactionLimit, dailyLimit }) => {
-        const provider = PROVIDERS.find((item) => item.id === id);
-        if (!provider || !Number.isFinite(transactionLimit) || transactionLimit <= 0 || !Number.isFinite(dailyLimit) || dailyLimit < transactionLimit) {
-          throw new Error('Daily limits must be at least the per-transaction limit');
-        }
-      });
-      const before = {
-        autoFailover: ROUTING_CONFIG.autoFailover,
-        rules: structuredCloneSafe(ROUTING_CONFIG.rules),
-        priorityRoutes: structuredCloneSafe(PROVIDERS.filter((provider) => provider.priority === 'primary')
-          .map(({ type, id, fallbackProviderId }) => ({ type, primaryProviderId: id, fallbackProviderId }))),
-        providerLimits: structuredCloneSafe(PROVIDERS.map(({ id, transactionLimit, dailyLimit }) => ({ id, transactionLimit, dailyLimit }))),
-      };
-      ROUTING_CONFIG.autoFailover = Boolean(changes.autoFailover);
-      ROUTING_CONFIG.rules = structuredCloneSafe(changes.rules);
-      changes.priorityRoutes.forEach((route) => {
-        PROVIDERS.filter((provider) => provider.type === route.type).forEach((provider) => {
-          provider.priority = provider.id === route.primaryProviderId ? 'primary' : 'fallback';
-          if (provider.id === route.primaryProviderId) {
-            provider.fallbackProviderId = route.fallbackProviderId;
-            provider.logs.unshift({
-              at: new Date().toISOString(), level: 'info',
-              message: `Smart routing priority updated · ${route.type.toUpperCase()} primary${route.fallbackProviderId ? ' and fallback configured' : ''}`,
-            });
-          }
-        });
-      });
-      changes.providerLimits.forEach(({ id, transactionLimit, dailyLimit }) => {
-        const provider = PROVIDERS.find((item) => item.id === id);
-        provider.transactionLimit = transactionLimit;
-        provider.dailyLimit = dailyLimit;
-      });
-      const after = {
-        autoFailover: ROUTING_CONFIG.autoFailover,
-        rules: structuredCloneSafe(ROUTING_CONFIG.rules),
-        priorityRoutes: structuredCloneSafe(PROVIDERS.filter((provider) => provider.priority === 'primary')
-          .map(({ type, id, fallbackProviderId }) => ({ type, primaryProviderId: id, fallbackProviderId }))),
-        providerLimits: structuredCloneSafe(PROVIDERS.map(({ id, transactionLimit, dailyLimit }) => ({ id, transactionLimit, dailyLimit }))),
-      };
-      recordAudit({
-        eventType: 'routing.configuration.updated', category: 'routing',
-        action: 'Updated smart routing configuration', target: 'Routing rules and provider limits',
-        changes: auditChanges(before, after),
-      });
-      return delay({ ok: true });
-    },
-    /** GET /finance/overview?range=7d|30d|90d&status= */
-    getFinancialData(filters = {}) {
-      if (!USE_MOCK) return http('/finance/overview', filters);
-      const range = ['7d', '30d', '90d'].includes(filters.range) ? filters.range : '30d';
-      const days = Number.parseInt(range, 10);
-      const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() - days + 1);
-      const settlements = SETTLEMENTS.filter((settlement) => {
-        const withinRange = new Date(`${settlement.period}T23:59:59`).getTime() >= cutoff.getTime();
-        return withinRange
-          && (!filters.status || filters.status === 'all' || settlement.status === filters.status)
-          && (!filters.providerId || settlement.providerId === filters.providerId)
-          && (!filters.merchantId || settlement.merchantId === filters.merchantId)
-          && (!filters.discrepanciesOnly || settlement.status === 'discrepancy');
-      }).sort((a, b) => b.period.localeCompare(a.period) || b.id.localeCompare(a.id));
-      const summary = FINANCIAL_SUMMARY[range];
-      return delay({ summary, settlements });
-    },
-    /** GET /reconciliation?batchId=&exceptionType=&reviewStatus= */
-    getReconciliationData(filters = {}) {
-      if (!USE_MOCK) return http('/reconciliation', filters);
-      const batches = RECONCILIATION_BATCHES.map(buildReconciliationBatch)
-        .sort((a, b) => new Date(b.importedAt) - new Date(a.importedAt));
-      const selectedBatchId = filters.batchId || batches[0]?.id || '';
-      const selectedBatch = batches.find((batch) => batch.id === selectedBatchId) || null;
-      const query = String(filters.q || '').trim().toLowerCase();
-      const rows = selectedBatch ? selectedBatch.rows.filter((row) =>
-        (!filters.exceptionType || filters.exceptionType === 'all' || row.exceptionType === filters.exceptionType)
-        && (!filters.reviewStatus || filters.reviewStatus === 'all' || row.reviewStatus === filters.reviewStatus)
-        && (!query || [row.id, row.providerReference, row.transactionId, row.internalTransaction?.reference].some((value) => String(value || '').toLowerCase().includes(query)))) : [];
-      const summary = batches.reduce((result, batch) => {
-        result.batches += 1;
-        result.providerRecords += batch.recordCount;
-        result.matched += batch.matchedCount;
-        result.exceptions += batch.exceptionCount;
-        result.pendingReview += batch.pendingReviewCount;
-        return result;
-      }, { batches: 0, providerRecords: 0, matched: 0, exceptions: 0, pendingReview: 0 });
-      return delay({ batches, selectedBatch, rows, summary, providers: PROVIDERS });
-    },
-    /** POST /reconciliation/batches */
-    importReconciliationStatement(providerId, file, records) {
-      if (!USE_MOCK) {
-        const formData = new FormData();
-        formData.append('providerId', providerId);
-        formData.append('statement', file);
-        return fetch(API_BASE + '/reconciliation/batches', {
-          method: 'POST', headers: { Accept: 'application/json' },
-          credentials: 'include', body: formData,
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /reconciliation/batches`);
-          return res.json();
-        });
-      }
-      const provider = PROVIDERS.find((item) => item.id === providerId);
-      if (!provider) return Promise.reject(new Error('Choose a valid payment provider'));
-      if (!Array.isArray(records) || !records.length) return Promise.reject(new Error('The statement contains no transaction records'));
-      if (records.length > 5000) return Promise.reject(new Error('A statement can contain at most 5,000 records'));
-      const batch = {
-        id: `REC-${new Date().toISOString().replace(/\D/g, '').slice(0, 12)}-${String(RECONCILIATION_BATCHES.length + 1).padStart(3, '0')}`,
-        providerId, providerName: provider.name, filename: String(file?.name || 'provider-statement.csv'),
-        importedAt: new Date().toISOString(), status: 'processing', records: structuredCloneSafe(records),
-      };
-      RECONCILIATION_BATCHES.unshift(batch);
-      recordAudit({
-        eventType: 'reconciliation.statement.imported', category: 'reconciliation',
-        action: `Imported ${records.length} ${provider.name} statement records`,
-        target: `${batch.id} · ${provider.name}`,
-        changes: [{ field: 'status', previousValue: null, updatedValue: batch.status }],
-      });
-      return delay(buildReconciliationBatch(batch));
-    },
-    /** PATCH /reconciliation/batches/:batchId/records/:recordId */
-    reviewReconciliationRecord(batchId, recordId, note = '') {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/reconciliation/batches/${encodeURIComponent(batchId)}/records/${encodeURIComponent(recordId)}`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ reviewStatus: 'reviewed', note }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /reconciliation/batches/${batchId}/records/${recordId}`);
-          return res.json();
-        });
-      }
-      const batch = RECONCILIATION_BATCHES.find((item) => item.id === batchId);
-      if (!batch) return Promise.reject(new Error(`Reconciliation batch not found: ${batchId}`));
-      const reconciledBatch = buildReconciliationBatch(batch);
-      const row = reconciledBatch.rows.find((item) => item.id === recordId);
-      if (!row) return Promise.reject(new Error(`Reconciliation record not found: ${recordId}`));
-      if (row.exceptionType === 'matched') return Promise.reject(new Error('Matched records do not require exception review'));
-      row.reviewStatus = 'reviewed';
-      row.review = { at: new Date().toISOString(), actor: 'Admin', note: String(note || '').trim() };
-      if (row.source === 'internal') {
-        const transaction = TRANSACTIONS.find((item) => item.id === row.transactionId);
-        if (transaction) {
-          transaction.reconciliationReviewStatus = 'reviewed';
-          transaction.reconciliationReview = row.review;
-        }
-      } else {
-        const index = Number(recordId.slice(recordId.lastIndexOf('-') + 1)) - 1;
-        if (batch.records[index]) {
-          batch.records[index].reviewStatus = 'reviewed';
-          batch.records[index].review = row.review;
-        }
-      }
-      recordAudit({
-        eventType: 'reconciliation.exception.reviewed', category: 'reconciliation',
-        action: 'Reviewed reconciliation exception',
-        target: `${recordId} · ${batchId}`,
-        changes: [{ field: 'reviewStatus', previousValue: 'pending', updatedValue: 'reviewed' }],
-      });
-      return delay({ ...row, batch: buildReconciliationBatch(batch) });
-    },
-    /** GET /refunds?status=&q=&disputeStatus= */
-    getRefunds(filters = {}) {
-      if (!USE_MOCK) return http('/refunds', filters);
-      const query = String(filters.q || '').trim().toLowerCase();
-      const rows = REFUNDS.filter((refund) => (!filters.status || filters.status === 'all' || refund.status === filters.status)
-        && (!filters.disputeStatus || filters.disputeStatus === 'all' || refund.dispute.status === filters.disputeStatus)
-        && (!query || [refund.id, refund.transactionId, refund.merchantName, refund.customer].some((value) => value.toLowerCase().includes(query))))
-        .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
-      return delay(rows);
-    },
-    /** GET /refunds/audit */
-    getRefundAudit(limit = 50) {
-      if (!USE_MOCK) return http('/refunds/audit', { limit });
-      return delay(REFUND_AUDIT.slice(0, limit));
-    },
-    /** PATCH /refunds/:id/status */
-    updateRefund(id, action, note = '') {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/refunds/${encodeURIComponent(id)}/status`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ action, note }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /refunds/${id}/status`);
-          return res.json();
-        });
-      }
-      const refund = REFUNDS.find((item) => item.id === id);
-      if (!refund) return Promise.reject(new Error(`Refund not found: ${id}`));
-      const transitions = {
-        approve: { from: ['requested'], to: 'approved', label: 'Refund approved' },
-        reject: { from: ['requested'], to: 'rejected', label: 'Refund rejected' },
-        process: { from: ['approved', 'failed'], to: 'processing', label: 'Refund processing' },
-        complete: { from: ['processing'], to: 'completed', label: 'Refund completed' },
-        fail: { from: ['processing'], to: 'failed', label: 'Refund failed' },
-      };
-      const transition = transitions[action];
-      if (!transition || !transition.from.includes(refund.status)) return Promise.reject(new Error('This refund action is not available for its current status'));
-      const cleanNote = String(note || '').trim();
-      if (action === 'reject' && !cleanNote) return Promise.reject(new Error('Add a reason before rejecting a refund'));
-      const previousStatus = refund.status;
-      refund.status = transition.to;
-      const timestamp = new Date().toISOString();
-      const auditNote = cleanNote || (action === 'process' && refund.status === 'processing' ? 'Refund submitted for provider processing.' : transition.label);
-      const entry = { id: `${id}-${Date.now()}`, refundId: id, transactionId: refund.transactionId, at: timestamp, actor: 'Admin', action: transition.label, note: auditNote };
-      refund.history.push({ at: timestamp, actor: 'Admin', action: transition.label, note: auditNote });
-      REFUND_AUDIT.unshift(entry);
-      recordAudit({
-        eventType: `refund.decision.${action}`, category: 'refund',
-        action: `${transition.label}: ${id}`, target: `${id} · ${refund.transactionId}`,
-        changes: [{ field: 'status', previousValue: previousStatus, updatedValue: refund.status }],
-      });
-      return delay(refund);
-    },
-    /** POST /refunds/:id/notes */
-    addRefundNote(id, note) {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/refunds/${encodeURIComponent(id)}/notes`, {
-          method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ note }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /refunds/${id}/notes`);
-          return res.json();
-        });
-      }
-      const refund = REFUNDS.find((item) => item.id === id);
-      if (!refund) return Promise.reject(new Error(`Refund not found: ${id}`));
-      const text = String(note || '').trim();
-      if (!text) return Promise.reject(new Error('Investigation note cannot be empty'));
-      const timestamp = new Date().toISOString();
-      refund.notes.push({ at: timestamp, actor: 'Admin', text });
-      refund.history.push({ at: timestamp, actor: 'Admin', action: 'Investigation note added', note: text });
-      REFUND_AUDIT.unshift({
-        id: `${id}-${Date.now()}`, refundId: id, transactionId: refund.transactionId,
-        at: timestamp, actor: 'Admin', action: 'Investigation note added', note: text,
-      });
-      recordAudit({
-        eventType: 'refund.investigation.note_added', category: 'refund',
-        action: 'Added refund investigation note', target: `${id} · ${refund.transactionId}`,
-        changes: [],
-      });
-      return delay(refund);
-    },
-    /** PATCH /refunds/:id/dispute */
-    updateRefundDispute(id, status, note = '') {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/refunds/${encodeURIComponent(id)}/dispute`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ status, note }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /refunds/${id}/dispute`);
-          return res.json();
-        });
-      }
-      const refund = REFUNDS.find((item) => item.id === id);
-      if (!refund) return Promise.reject(new Error(`Refund not found: ${id}`));
-      if (!['open', 'under_review', 'resolved', 'none'].includes(status)) return Promise.reject(new Error('Invalid dispute status'));
-      const previousStatus = refund.dispute.status;
-      const text = String(note || '').trim();
-      if (status !== 'none' && !text && !refund.dispute.reason) return Promise.reject(new Error('Add an investigation note for this dispute'));
-      const timestamp = new Date().toISOString();
-      refund.dispute = { status, reason: text || refund.dispute.reason };
-      const label = `Dispute ${status.replace('_', ' ')}`;
-      const auditNote = text || refund.dispute.reason || label;
-      refund.history.push({ at: timestamp, actor: 'Admin', action: label, note: auditNote });
-      REFUND_AUDIT.unshift({
-        id: `${id}-${Date.now()}`, refundId: id, transactionId: refund.transactionId,
-        at: timestamp, actor: 'Admin', action: label, note: auditNote,
-      });
-      recordAudit({
-        eventType: `refund.dispute.${status}`, category: 'refund',
-        action: label, target: `${id} · ${refund.transactionId}`,
-        changes: [{ field: 'disputeStatus', previousValue: previousStatus, updatedValue: status }],
-      });
-      return delay(refund);
-    },
-    /** GET /analytics/transactions?period=month */
-    getTransactionSeries(period = 'month') {
-      return USE_MOCK ? delay(buildSeries(period)) : http('/analytics/transactions', { period });
-    },
-    /** GET /analytics/payment-methods?range=7d|30d|90d */
-    getPaymentMethodDistribution(range = '30d') {
-      if (!USE_MOCK) return http('/analytics/payment-methods', { range });
-      const total = (KPIS[range] || KPIS['30d']).totalTransactions;
-      let assigned = 0;
-      return delay(PAYMENT_METHODS.map((method, index) => {
-        const count = index === PAYMENT_METHODS.length - 1
-          ? total - assigned
-          : Math.round(total * method.share);
-        assigned += count;
-        return {
-          ...method,
-          count,
-        };
-      }));
-    },
-    /** GET /analytics/transactions?period=week */
-    getDailyActivity() {
-      if (!USE_MOCK) return http('/analytics/transactions/daily');
-      return delay(buildSeries('week').map((day) => ({
-        date: day.date,
-        label: day.label,
-        total: day.successful + day.failed + day.pending,
-      })));
-    },
-    /** GET /transactions?filters... */
-    getTransactions(filters = {}) {
-      if (!USE_MOCK) return http('/transactions', filters);
-      const query = String(filters.id || '').trim().toLowerCase();
-      const amountMin = filters.amountMin === '' || filters.amountMin == null ? null : Number(filters.amountMin);
-      const amountMax = filters.amountMax === '' || filters.amountMax == null ? null : Number(filters.amountMax);
-      const duplicateCounts = TRANSACTIONS.reduce((counts, transaction) => {
-        const key = transaction.duplicateGroup || `${transaction.merchantId}|${transaction.reference}|${transaction.amount}`;
-        counts.set(key, (counts.get(key) || 0) + 1);
-        return counts;
+    });
+    const totalFee = paid.reduce((sum, tx) => sum + Number(tx.fee_minor || 0), 0);
+    const providerFees = paid.reduce((sum, tx) => sum + Math.min(Number(tx.fee_minor || 0), providerFeeEstimate(providers.get(tx.provider_id), Number(tx.amount_minor))), 0);
+    const gross = paid.reduce((sum, tx) => sum + Number(tx.amount_minor), 0);
+    const refundTotal = refunds.reduce((sum, refund) => sum + Number(refund.amount_minor), 0);
+    const summary = {
+      processedVolume: major(gross),
+      platformFees: major(totalFee - providerFees),
+      providerFees: major(providerFees),
+      merchantPayables: major(gross - totalFee - refundTotal),
+      refundAmount: major(refundTotal),
+      pendingSettlementAmount: Math.round(settlements.filter((row) => row.status === 'pending' || row.status === 'processing').reduce((sum, row) => sum + row.payableAmount, 0) * 100) / 100,
+    };
+    const filtered = settlements.filter((row) => (!filters.status || filters.status === 'all' || row.status === filters.status)
+      && (!filters.providerId || row.providerId === String(filters.providerId))
+      && (!filters.merchantId || row.merchantId === filters.merchantId)
+      && (!filters.discrepanciesOnly || row.status === 'discrepancy'))
+      .sort((a, b) => b.period.localeCompare(a.period) || b.processedVolume - a.processedVolume);
+    return { summary, settlements: filtered };
+  },
+
+  /* ----- reconciliation ----- */
+  async getReconciliationData(filters = {}) {
+    const [batches, providers] = await Promise.all([reconciliationBatches(), providerRecords()]);
+    const selectedBatch = batches.find((batch) => batch.id === (filters.batchId || batches[0]?.id)) || null;
+    const query = clean(filters.q).toLowerCase();
+    const rowsOut = selectedBatch ? selectedBatch.rows.filter((row) => (!filters.exceptionType || filters.exceptionType === 'all' || row.exceptionType === filters.exceptionType)
+      && (!filters.reviewStatus || filters.reviewStatus === 'all' || row.reviewStatus === filters.reviewStatus)
+      && (!query || [row.id, row.providerReference, row.transactionId, row.internalTransaction?.reference].some((value) => String(value || '').toLowerCase().includes(query)))) : [];
+    const summary = batches.reduce((result, batch) => {
+      result.batches += 1;
+      result.providerRecords += batch.recordCount;
+      result.matched += batch.matchedCount;
+      result.exceptions += batch.exceptionCount;
+      result.pendingReview += batch.pendingReviewCount;
+      return result;
+    }, { batches: 0, providerRecords: 0, matched: 0, exceptions: 0, pendingReview: 0 });
+    return { batches, selectedBatch, rows: rowsOut, summary, providers };
+  },
+  async importReconciliationStatement(providerId, file, records) {
+    const provider = (await providerRecords()).find((item) => item.id === String(providerId));
+    if (!provider) throw new Error('Choose a valid payment provider');
+    if (!Array.isArray(records) || !records.length) throw new Error('The statement contains no transaction records');
+    if (records.length > 5000) throw new Error('A statement can contain at most 5,000 records');
+    const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+    const batch = {
+      id: `REC-${stamp}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+      providerId: provider.id, providerName: provider.name, filename: String(file?.name || 'provider-statement.csv').slice(0, 120),
+      importedAt: nowIso(),
+      records: records.map((record) => ({
+        providerReference: clean(record.providerReference), transactionId: clean(record.transactionId),
+        amount: Number(record.amount), currency: clean(record.currency) || 'BDT', status: clean(record.status) || 'settled', settledAt: clean(record.settledAt),
+      })),
+      reviews: {},
+    };
+    await putSetting(`reconciliation.batch.${batch.id}`, batch, `Provider statement imported for reconciliation (${provider.name})`);
+    const built = await saveBatchSummary(batch.id);
+    await recordAudit({
+      action: 'reconciliation.statement.imported', label: `Imported ${records.length} ${provider.name} statement records`, category: 'reconciliation',
+      entityType: 'reconciliation_batch', entityId: batch.id, target: `${batch.id} · ${provider.name}`,
+      changes: [{ field: 'status', previousValue: null, updatedValue: built?.status || 'processing' }],
+    });
+    return built;
+  },
+  async reviewReconciliationRecord(batchId, recordId, note = '') {
+    const raw = await getSetting(`reconciliation.batch.${batchId}`);
+    if (!raw) throw new Error(`Reconciliation batch not found: ${batchId}`);
+    const built = (await reconciliationBatches()).find((batch) => batch.id === batchId);
+    const row = built?.rows.find((item) => item.id === recordId);
+    if (!row) throw new Error(`Reconciliation record not found: ${recordId}`);
+    if (row.exceptionType === 'matched') throw new Error('Matched records do not require exception review');
+    const ctx = await adminContext();
+    raw.reviews = { ...(raw.reviews || {}), [recordId]: { at: nowIso(), actor: ctx.name, note: clean(note) } };
+    await putSetting(`reconciliation.batch.${batchId}`, raw, 'Provider statement imported for reconciliation');
+    const batch = await saveBatchSummary(batchId);
+    await recordAudit({
+      action: 'reconciliation.exception.reviewed', label: 'Reviewed reconciliation exception', category: 'reconciliation',
+      entityType: 'reconciliation_batch', entityId: batchId, target: `${recordId} · ${batchId}`,
+      changes: [{ field: 'reviewStatus', previousValue: 'pending', updatedValue: 'reviewed' }],
+    });
+    return { ...(batch?.rows.find((item) => item.id === recordId) || row), batch };
+  },
+
+  /* ----- refunds ----- */
+  async getRefunds(filters = {}) {
+    const query = clean(filters.q).toLowerCase();
+    return (await refundRecords()).filter((refund) => (!filters.status || filters.status === 'all' || refund.status === filters.status)
+      && (!filters.disputeStatus || filters.disputeStatus === 'all' || refund.dispute.status === filters.disputeStatus)
+      && (!query || [refund.id, refund.transactionId, refund.merchantName, refund.customer].some((value) => String(value).toLowerCase().includes(query))));
+  },
+  async getRefundAudit(limit = 50) {
+    const refunds = await refundRecords();
+    return refunds.flatMap((refund) => refund.history.map((entry, index) => ({
+      id: `${refund.id}-${index}`, refundId: refund.id, transactionId: refund.transactionId,
+      at: entry.at, actor: entry.actor, action: entry.action, note: entry.note,
+    }))).sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, limit);
+  },
+  async updateRefund(id, action, note = '') {
+    const current = await reloadRefund(id);
+    const transitions = {
+      approve: { from: ['requested'], label: 'Refund approved' },
+      reject: { from: ['requested'], to: 'rejected', label: 'Refund rejected' },
+      process: { from: ['approved', 'failed'], to: 'processing', label: 'Refund processing' },
+      complete: { from: ['processing'], to: 'succeeded', label: 'Refund completed' },
+      fail: { from: ['processing'], to: 'failed', label: 'Refund failed' },
+    };
+    const transition = transitions[action];
+    if (!transition || !transition.from.includes(current.status)) throw new Error('This refund action is not available for its current status');
+    const cleanNote = clean(note);
+    if (action === 'reject' && !cleanNote) throw new Error('Add a reason before rejecting a refund');
+    if (transition.to) {
+      const update = { status: transition.to };
+      if (action === 'complete') update.processed_at = nowIso();
+      if (action === 'fail' || action === 'reject') update.failure_message = cleanNote || transition.label;
+      if (action === 'process') update.failure_message = null;
+      await one(supabase.from('refunds').update(update).eq('id', current.uuid));
+      if (action === 'complete') await syncTransactionRefundTotals(current.transactionUuid);
+    }
+    await recordAudit({
+      action: `refund.decision.${action}`, label: transition.label, category: 'refund', merchantId: current.merchantId,
+      entityType: 'refund', entityId: current.uuid, target: `${current.id} · ${current.transactionId}`,
+      note: cleanNote || (action === 'process' ? 'Refund submitted for provider processing.' : transition.label),
+      changes: [{ field: 'status', previousValue: current.status, updatedValue: action === 'approve' ? 'approved' : { rejected: 'rejected', processing: 'processing', succeeded: 'completed', failed: 'failed' }[transition.to] }],
+    });
+    invalidate('tx:', 'refunds');
+    return reloadRefund(id);
+  },
+  async addRefundNote(id, note) {
+    const text = clean(note);
+    if (!text) throw new Error('Investigation note cannot be empty');
+    const current = await reloadRefund(id);
+    await recordAudit({
+      action: 'refund.investigation.note_added', label: 'Investigation note added', category: 'refund', merchantId: current.merchantId,
+      entityType: 'refund', entityId: current.uuid, target: `${current.id} · ${current.transactionId}`, note: text,
+    });
+    return reloadRefund(id);
+  },
+  async updateRefundDispute(id, status, note = '') {
+    if (!['open', 'under_review', 'resolved', 'none'].includes(status)) throw new Error('Invalid dispute status');
+    const current = await reloadRefund(id);
+    const text = clean(note);
+    if (status !== 'none' && !text && !current.dispute.reason) throw new Error('Add an investigation note for this dispute');
+    const label = `Dispute ${status.replace('_', ' ')}`;
+    await recordAudit({
+      action: `refund.dispute.${status}`, label, category: 'refund', merchantId: current.merchantId,
+      entityType: 'refund', entityId: current.uuid, target: `${current.id} · ${current.transactionId}`,
+      note: text || current.dispute.reason || label,
+      changes: [{ field: 'disputeStatus', previousValue: current.dispute.status, updatedValue: status }],
+    });
+    return reloadRefund(id);
+  },
+
+  /* ----- transactions ----- */
+  async getTransactions(filters = {}) {
+    let query = supabase.from('transactions').select(TX_SELECT).order('created_at', { ascending: false }).limit(1000);
+    if (clean(filters.id)) query = query.ilike('public_id', like(filters.id));
+    if (filters.merchantId) query = query.eq('merchant_id', filters.merchantId);
+    if (filters.providerId) query = query.eq('provider_id', Number(filters.providerId));
+    if (filters.status && filters.status !== 'all' && UI_TO_DB_STATUS[filters.status]) query = query.in('status', UI_TO_DB_STATUS[filters.status]);
+    if (filters.from) query = query.gte('created_at', dayStartIso(filters.from));
+    if (filters.to) query = query.lt('created_at', new Date(Date.parse(dayStartIso(filters.to)) + DAY).toISOString());
+    if (filters.amountMin !== '' && filters.amountMin != null) query = query.gte('amount_minor', toMinor(filters.amountMin));
+    if (filters.amountMax !== '' && filters.amountMax != null) query = query.lte('amount_minor', toMinor(filters.amountMax));
+    let list = (await rows(query)).map(mapTransaction);
+    if (filters.duplicatesOnly) {
+      const counts = list.reduce((map, tx) => {
+        if (tx.reference === '—') return map;
+        const key = `${tx.merchantId}|${tx.reference}|${tx.amount}`;
+        map.set(key, (map.get(key) || 0) + 1);
+        return map;
       }, new Map());
-      const rows = TRANSACTIONS.filter((transaction) => {
-        const transactionDate = transaction.createdAt.slice(0, 10);
-        const duplicateKey = transaction.duplicateGroup || `${transaction.merchantId}|${transaction.reference}|${transaction.amount}`;
-        return (!query || transaction.id.toLowerCase().includes(query))
-          && (!filters.merchantId || transaction.merchantId === filters.merchantId)
-          && (!filters.providerId || transaction.providerId === filters.providerId)
-          && (!filters.status || filters.status === 'all' || transaction.status === filters.status)
-          && (!filters.from || transactionDate >= filters.from)
-          && (!filters.to || transactionDate <= filters.to)
-          && (amountMin === null || transaction.amount >= amountMin)
-          && (amountMax === null || transaction.amount <= amountMax)
-          && (!filters.duplicatesOnly || duplicateCounts.get(duplicateKey) > 1);
-      }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-      return delay(rows);
-    },
-    /** GET /transactions/:id with lifecycle history */
-    getTransaction(id) {
-      if (!USE_MOCK) return http(`/transactions/${encodeURIComponent(id)}`);
-      const transaction = TRANSACTIONS.find((item) => item.id === id);
-      if (!transaction) return Promise.reject(new Error(`Transaction not found: ${id}`));
-      return delay(transaction);
-    },
-    /** GET /merchants/stats */
-    getMerchantStats() {
-      return USE_MOCK ? delay(MERCHANT_STATS) : http('/merchants/stats');
-    },
-    /** GET /admin/access-options */
-    getAdminAccessOptions() {
-      return USE_MOCK ? delay({ roles: ADMIN_ROLES, permissions: ADMIN_PERMISSIONS }) : http('/admin/access-options');
-    },
-    /** GET /admin/users?status=&q= */
-    getAdminUsers(filters = {}) {
-      if (!USE_MOCK) return http('/admin/users', filters);
-      const query = String(filters.q || '').trim().toLowerCase();
-      const rows = ADMIN_USERS.filter((admin) => (
-        (!filters.status || filters.status === 'all' || admin.status === filters.status)
-        && (!query || [admin.name, admin.email, admin.role, admin.id].some((value) => value.toLowerCase().includes(query)))
-      )).sort((a, b) => a.name.localeCompare(b.name));
-      return delay(rows);
-    },
-    /** GET /admin/users/:id including recent masked authentication events. */
-    getAdminUser(id) {
-      if (!USE_MOCK) return http(`/admin/users/${encodeURIComponent(id)}`);
-      const admin = ADMIN_USERS.find((item) => item.id === id);
-      if (!admin) return Promise.reject(new Error(`Admin user not found: ${id}`));
-      return delay(admin);
-    },
-    /** GET /admin/me */
-    getMyAdminProfile() {
-      if (!USE_MOCK) return http('/admin/me');
-      return delay(ADMIN_USERS[0]);
-    },
-    /** GET /admin/preferences */
-    async getAdminSettings() {
-      if (!USE_MOCK) return http('/admin/preferences');
-      let saved;
-      try {
-        const raw = localStorage.getItem(ADMIN_SETTINGS_KEY);
-        saved = raw ? JSON.parse(raw) : {};
-      } catch (error) {
-        throw new Error(`Unable to read saved admin preferences: ${error.message}`);
-      }
-      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved admin preferences are invalid');
-      const settings = { ...DEFAULT_ADMIN_SETTINGS, ...saved };
-      if (!ADMIN_SETTINGS_OPTIONS.timeZones.some((option) => option.value === settings.timeZone)
-        || !ADMIN_SETTINGS_OPTIONS.dateFormats.some((option) => option.value === settings.dateFormat)
-        || !ADMIN_SETTINGS_OPTIONS.ranges.some((option) => option.value === settings.defaultRange)) {
-        throw new Error('Saved admin preferences contain unsupported values');
-      }
-      return delay({ settings, options: ADMIN_SETTINGS_OPTIONS, demo: true });
-    },
-    /** PATCH /admin/preferences */
-    async saveAdminSettings(changes) {
-      if (!USE_MOCK) {
-        const res = await fetch(API_BASE + '/admin/preferences', {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(changes),
-        });
-        if (!res.ok) throw new Error(`API ${res.status}: /admin/preferences`);
-        return res.json();
-      }
-      if (!ADMIN_SETTINGS_OPTIONS.timeZones.some((option) => option.value === changes.timeZone)
-        || !ADMIN_SETTINGS_OPTIONS.dateFormats.some((option) => option.value === changes.dateFormat)
-        || !ADMIN_SETTINGS_OPTIONS.ranges.some((option) => option.value === changes.defaultRange)) {
-        throw new Error('Choose a supported time zone, date format, and dashboard range');
-      }
-      const settings = { timeZone: changes.timeZone, dateFormat: changes.dateFormat, defaultRange: changes.defaultRange };
-      try {
-        localStorage.setItem(ADMIN_SETTINGS_KEY, JSON.stringify(settings));
-      } catch (error) {
-        throw new Error(`Unable to save admin preferences: ${error.message}`);
-      }
-      return delay({ settings, options: ADMIN_SETTINGS_OPTIONS, demo: true });
-    },
-    /** PATCH /admin/me — actor identity is always derived from the authenticated session. */
-    updateMyAdminProfile(changes) {
-      if (!USE_MOCK) {
-        const { avatarDataUrl, ...profile } = changes;
-        const body = new FormData();
-        Object.entries(profile).forEach(([key, value]) => body.append(key, String(value)));
-        if (avatarDataUrl !== undefined) body.append('removeAvatar', String(!avatarDataUrl));
-        if (avatarDataUrl) {
-          const [metadata, encoded] = String(avatarDataUrl).split(',');
-          const mime = /^data:(image\/(?:jpeg|png|webp));base64$/.exec(metadata || '')?.[1];
-          if (!mime || !encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || Math.floor(encoded.length * 3 / 4) > 2 * 1024 * 1024) {
-            return Promise.reject(new Error('Profile picture must be a JPEG, PNG, or WebP image no larger than 2 MB'));
-          }
-          const bytes = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
-          body.append('avatar', new Blob([bytes], { type: mime }), 'admin-profile');
-        }
-        return fetch(API_BASE + '/admin/me', { method: 'PATCH', credentials: 'include', body }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /admin/me`);
-          return res.json();
-        });
-      }
-      const admin = ADMIN_USERS[0];
-      const name = String(changes.name || '').trim();
-      const email = String(changes.email || '').trim().toLowerCase();
-      const jobTitle = String(changes.jobTitle || '').trim();
-      const phone = String(changes.phone || '').trim();
-      if (!name || name.length > 100) return Promise.reject(new Error('Enter a name between 1 and 100 characters'));
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return Promise.reject(new Error('Enter a valid work email address'));
-      if (ADMIN_USERS.some((item) => item.id !== admin.id && item.email.toLowerCase() === email)) return Promise.reject(new Error('Another admin account already uses this email'));
-      if (jobTitle.length > 100) return Promise.reject(new Error('Job title must be 100 characters or fewer'));
-      if (phone && !/^[+()\d .-]{7,24}$/.test(phone)) return Promise.reject(new Error('Enter a valid phone number'));
-      if (changes.avatarDataUrl !== undefined && changes.avatarDataUrl !== null && changes.avatarDataUrl !== '') {
+      list = list.filter((tx) => tx.reference !== '—' && counts.get(`${tx.merchantId}|${tx.reference}|${tx.amount}`) > 1);
+    }
+    return list;
+  },
+  async getTransaction(id) {
+    const tx = await one(supabase.from('transactions').select(TX_SELECT).eq('public_id', id).maybeSingle());
+    if (!tx) throw new Error(`Transaction not found: ${id}`);
+    const [events, attempts, providers] = await Promise.all([
+      rows(supabase.from('transaction_events').select('event_type,from_status,to_status,source,payload,created_at').eq('transaction_id', tx.id).order('created_at')),
+      rows(supabase.from('payment_attempts').select('id,provider_id,status,redirect_url,failure_code,failure_message,provider_response,verified_at,created_at,updated_at').eq('transaction_id', tx.id).order('created_at')),
+      providerMap(),
+    ]);
+    const dto = mapTransaction(tx);
+    const history = events.map((event) => ({
+      status: event.event_type === 'payment.created' ? 'created' : event.to_status ? uiTxStatus(event.to_status) : event.event_type,
+      at: event.created_at,
+      note: EVENT_NOTES[event.event_type] || `${event.event_type.replace(/[._]/g, ' ')}${event.source ? ` · ${event.source}` : ''}`,
+    }));
+    if (!history.length) {
+      history.push({ status: 'created', at: tx.created_at, note: 'Payment request received' });
+      if (tx.paid_at) history.push({ status: 'successful', at: tx.paid_at, note: 'Provider confirmed payment' });
+      if (tx.failed_at) history.push({ status: 'failed', at: tx.failed_at, note: tx.failure_message || 'Payment failed' });
+    }
+    const ATTEMPT_LABEL = { created: 'Created', redirected: 'Redirected to provider', verifying: 'Verifying', succeeded: 'Succeeded', failed: 'Declined', cancelled: 'Cancelled', error: 'Error' };
+    dto.history = history;
+    dto.investigation = attempts.length ? {
+      initiatedAt: tx.created_at,
+      selectedProvider: dto.providerName,
+      retryAttempts: Math.max(attempts.length - 1, 0),
+      apiAttempts: attempts.map((attempt, index) => {
+        const http = attempt.provider_response?.http_status || attempt.provider_response?.status_code;
+        const end = attempt.verified_at || (['failed', 'cancelled', 'error', 'succeeded'].includes(attempt.status) ? attempt.updated_at : null);
+        const latency = end ? new Date(end) - new Date(attempt.created_at) : NaN;
+        return {
+          attempt: index + 1,
+          at: attempt.created_at,
+          requestStatus: `${providers.get(attempt.provider_id)?.name || 'Provider'} · ${attempt.redirect_url ? 'Redirect issued' : 'Sent'}`,
+          requestHttpStatus: http ? String(http) : 'Not recorded',
+          responseStatus: `${ATTEMPT_LABEL[attempt.status] || attempt.status}${attempt.failure_message ? ` · ${attempt.failure_message}` : ''}`,
+          responseHttpStatus: http ? String(http) : 'Not recorded',
+          latencyMs: Number.isFinite(latency) && latency >= 0 ? latency : null,
+        };
+      }),
+    } : undefined;
+    return dto;
+  },
+
+  /* ----- merchants ----- */
+  async getMerchantStats() {
+    const list = await merchantRows();
+    return {
+      total: list.length,
+      active: list.filter((merchant) => merchant.status === 'active').length,
+      suspended: list.filter((merchant) => merchant.status === 'suspended').length,
+      pending: list.filter((merchant) => merchant.status === 'pending').length,
+    };
+  },
+  async getMerchants(filters = {}) {
+    const query = clean(filters.q).toLowerCase();
+    return (await merchantRecords()).filter((merchant) => (!filters.status || filters.status === 'all' || merchant.status === filters.status)
+      && (!query || [merchant.name, merchant.owner, merchant.email, merchant.id, merchant.code].some((value) => String(value).toLowerCase().includes(query))));
+  },
+  async getMerchant(id) {
+    const merchant = (await merchantRecords()).find((item) => item.id === id);
+    if (!merchant) throw new Error(`Merchant not found: ${id}`);
+    const recent = await rows(supabase.from('transactions').select('public_id,created_at,amount_minor,status,payment_providers(name),payment_methods(name)')
+      .eq('merchant_id', id).order('created_at', { ascending: false }).limit(5));
+    return {
+      ...merchant,
+      transactions: recent.map((tx) => ({ id: tx.public_id, date: tx.created_at, amount: major(tx.amount_minor), method: tx.payment_providers?.name || tx.payment_methods?.name || '—', status: uiTxStatus(tx.status) })),
+    };
+  },
+  async updateMerchant(id, changes) {
+    const before = await DataService.getMerchant(id);
+    const ctx = await adminContext();
+    const update = {};
+    if (changes.applicationStatus === 'approved') Object.assign(update, { status: 'active', approved_by: ctx.userId, approved_at: nowIso(), suspended_at: null, suspended_reason: null });
+    else if (changes.applicationStatus === 'rejected') Object.assign(update, { status: 'closed' });
+    else if (changes.status === 'suspended') Object.assign(update, { status: 'suspended', suspended_at: nowIso(), suspended_reason: 'Suspended by platform admin' });
+    else if (changes.status === 'active') Object.assign(update, { status: 'active', suspended_at: null, suspended_reason: null });
+    if (changes.verificationStatus === 'verified') Object.assign(update, { kyc_status: 'verified', kyc_verified_at: nowIso() });
+    if (Object.keys(update).length) await one(supabase.from('merchants').update(update).eq('id', id));
+    if (changes.transactionLimit !== undefined || changes.dailyLimit !== undefined || changes.permissions !== undefined) {
+      const current = (await getSetting(`merchant_policy.${id}`, {})) || {};
+      const next = { ...current };
+      if (changes.transactionLimit !== undefined) next.transactionLimit = changes.transactionLimit;
+      if (changes.dailyLimit !== undefined) next.dailyLimit = changes.dailyLimit;
+      if (changes.permissions !== undefined) next.permissions = changes.permissions;
+      await putSetting(`merchant_policy.${id}`, next, `Admin policy for merchant ${before.code}`);
+    }
+    invalidate('merchants');
+    const after = await DataService.getMerchant(id);
+    const field = Object.keys(changes)[0];
+    const label = field === 'applicationStatus'
+      ? `${changes.applicationStatus === 'approved' ? 'Approved' : 'Rejected'} merchant application: ${after.name}`
+      : field === 'verificationStatus' ? `Verified business information: ${after.name}`
+        : field === 'status' ? `${changes.status === 'suspended' ? 'Suspended' : 'Activated'} merchant: ${after.name}`
+          : field === 'permissions' ? `Updated merchant permissions: ${after.name}`
+            : `Updated merchant transaction limits: ${after.name}`;
+    await recordAudit({
+      action: field === 'applicationStatus' ? `merchant.application.${changes.applicationStatus}` : field === 'status' ? `merchant.account.${changes.status}` : 'merchant.configuration.updated',
+      label, category: 'merchant', merchantId: id, entityType: 'merchant', entityId: id, target: `${after.name} · ${after.code}`,
+      changes: diffChanges(before, after, Object.keys(changes)),
+    });
+    return after;
+  },
+
+  /* ----- admin users ----- */
+  getAdminAccessOptions() { return accessOptions(); },
+  async getAdminUsers(filters = {}) {
+    const query = clean(filters.q).toLowerCase();
+    return (await adminRecords()).filter((admin) => (!filters.status || filters.status === 'all' || admin.status === filters.status)
+      && (!query || [admin.name, admin.email, admin.role, admin.id].some((value) => String(value).toLowerCase().includes(query))))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  },
+  async getAdminUser(id) {
+    const admin = (await adminRecords()).find((item) => item.id === id);
+    if (!admin) throw new Error(`Admin user not found: ${id}`);
+    const ctx = await adminContext();
+    if (admin.id === ctx.userId) admin.twoFactorEnabled = await myTwoFactorEnrolled() || admin.twoFactorEnabled;
+    return admin;
+  },
+  async getMyAdminProfile() {
+    const ctx = await adminContext();
+    try {
+      return await DataService.getAdminUser(ctx.userId);
+    } catch {
+      const options = await accessOptions();
+      return mapAdmin(ctx.row, {}, [], options);
+    }
+  },
+  async updateMyAdminProfile(changes) {
+    const ctx = await adminContext();
+    const name = clean(changes.name);
+    const email = clean(changes.email).toLowerCase();
+    const jobTitle = clean(changes.jobTitle);
+    const phone = clean(changes.phone);
+    if (!name || name.length > 100) throw new Error('Enter a name between 1 and 100 characters');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new Error('Enter a valid work email address');
+    if (jobTitle.length > 80) throw new Error('Job title must be 80 characters or fewer');
+    if (phone && !/^[+()\d .-]{7,24}$/.test(phone)) throw new Error('Enter a valid phone number');
+    const update = { full_name: name, job_title: jobTitle || null, phone: phone ? phone.replace(/[^\d+]/g, '') : null };
+    if (changes.avatarDataUrl !== undefined) {
+      if (changes.avatarDataUrl) {
         const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(changes.avatarDataUrl);
-        if (!match || Math.floor(match[2].length * 3 / 4) > 2 * 1024 * 1024) {
-          return Promise.reject(new Error('Profile picture must be a JPEG, PNG, or WebP image no larger than 2 MB'));
-        }
+        if (!match || Math.floor(match[2].length * 3 / 4) > 2 * 1024 * 1024) throw new Error('Profile picture must be a JPEG, PNG, or WebP image no larger than 2 MB');
       }
-      Object.assign(admin, { name, email, jobTitle, phone });
-      if (changes.avatarDataUrl !== undefined) admin.avatarDataUrl = changes.avatarDataUrl || '';
-      recordAudit({
-        eventType: 'admin.profile.updated', category: 'admin',
-        action: 'Updated own admin profile', actorName: admin.name, actorId: admin.id, target: `${admin.name} · ${admin.id}`,
-      });
-      return delay(admin);
-    },
-    /** POST /admin/users — sends an invitation; never accepts or stores a password. */
-    createAdminUser(input) {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/admin/users`, {
-          method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(input),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /admin/users`);
-          return res.json();
-        });
-      }
-      const name = String(input.name || '').trim();
-      const email = String(input.email || '').trim().toLowerCase();
-      if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return Promise.reject(new Error('Enter a name and a valid email address'));
-      if (ADMIN_USERS.some((admin) => admin.email.toLowerCase() === email)) return Promise.reject(new Error('An admin account already exists for this email'));
-      if (!ADMIN_ROLES.includes(input.role)) return Promise.reject(new Error('Select a valid admin role'));
-      const permissions = [...new Set(input.permissions || [])];
-      if (permissions.some((permission) => !ADMIN_PERMISSIONS.some((item) => item.key === permission))) return Promise.reject(new Error('One or more permissions are invalid'));
-      const allowedIpRanges = [...new Set((input.allowedIpRanges || []).map((range) => String(range).trim()).filter(Boolean))];
-      if (allowedIpRanges.some((range) => !isValidIPv4Range(range))) return Promise.reject(new Error('One or more approved network ranges are invalid'));
-      if (input.requireApprovedNetwork && allowedIpRanges.length === 0) return Promise.reject(new Error('Add an approved network before requiring network restrictions'));
-      const admin = {
-        id: `adm_${Date.now()}`, name, email, role: input.role, status: 'inactive',
-        twoFactorEnabled: false, twoFactorRequired: Boolean(input.twoFactorRequired),
-        requireApprovedNetwork: Boolean(input.requireApprovedNetwork),
-        allowedIpRanges,
-        permissions,
-        invitationStatus: 'pending',
-        loginHistory: [],
+      update.avatar_url = changes.avatarDataUrl || null;
+    }
+    const { error } = await supabase.from('profiles').update(update).eq('id', ctx.userId);
+    if (error) throw new Error(/duplicate|unique/i.test(error.message) ? 'Another account already uses this phone number' : fail(error).message);
+    let emailNote = '';
+    if (email !== String(ctx.email).toLowerCase()) {
+      const { error: authError } = await supabase.auth.updateUser({ email });
+      if (authError) throw new Error(authError.message);
+      emailNote = 'Check both inboxes to confirm the new email address.';
+    }
+    await recordAudit({ action: 'admin.profile.updated', label: 'Updated own admin profile', category: 'admin', entityType: 'admin', entityId: ctx.userId, target: `${name} · ${email}` });
+    contextPromise = null;
+    invalidate('admins');
+    const profile = await DataService.getMyAdminProfile();
+    return emailNote ? { ...profile, notice: emailNote } : profile;
+  },
+  async createAdminUser(input) {
+    const name = clean(input.name);
+    const email = clean(input.email).toLowerCase();
+    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Enter a name and a valid email address');
+    const options = await accessOptions();
+    const role = options.roleRows.find((item) => item.display_name === input.role);
+    if (!role) throw new Error('Select a valid admin role');
+    const allowedIpRanges = [...new Set((input.allowedIpRanges || []).map(clean).filter(Boolean))];
+    if (allowedIpRanges.some((range) => !validIpRange(range))) throw new Error('One or more approved network ranges are invalid');
+    if (input.requireApprovedNetwork && !allowedIpRanges.length) throw new Error('Add an approved network before requiring network restrictions');
+    const profile = await one(supabase.from('profiles').select('id,full_name,email').eq('email', email).maybeSingle());
+    if (!profile) throw new Error(`No Purpose Gateway account exists for ${email}. Ask them to sign up first (for example through the Merchant Dashboard), then add them here.`);
+    const existing = await one(supabase.from('admin_users').select('profile_id,deleted_at').eq('profile_id', profile.id).maybeSingle());
+    if (existing && !existing.deleted_at) throw new Error('An admin account already exists for this email');
+    if (existing) await one(supabase.from('admin_users').update({ role_id: role.id, status: 'invited', deleted_at: null }).eq('profile_id', profile.id));
+    else await one(supabase.from('admin_users').insert({ profile_id: profile.id, role_id: role.id, status: 'invited' }));
+    if (!profile.full_name) await one(supabase.from('profiles').update({ full_name: name }).eq('id', profile.id));
+    await putSetting(`admin_access.${profile.id}`, { twoFactorRequired: Boolean(input.twoFactorRequired), requireApprovedNetwork: Boolean(input.requireApprovedNetwork), allowedIpRanges }, 'Admin access restrictions');
+    await recordAudit({
+      action: 'admin.account.invited', label: `Invited admin account: ${email}`, category: 'admin', entityType: 'admin', entityId: profile.id, target: `${name} · ${email}`,
+      changes: [
+        { field: 'status', previousValue: null, updatedValue: 'inactive · invitation pending' },
+        { field: 'role', previousValue: null, updatedValue: role.display_name },
+        { field: 'twoFactorRequired', previousValue: null, updatedValue: Boolean(input.twoFactorRequired) },
+      ],
+    });
+    invalidate('admins');
+    return DataService.getAdminUser(profile.id);
+  },
+  async updateAdminUser(id, changes) {
+    const ctx = await adminContext();
+    const admin = await DataService.getAdminUser(id);
+    const all = await adminRecords();
+    const options = await accessOptions();
+    if (id === ctx.userId && changes.status === 'inactive') throw new Error('You cannot deactivate your own account');
+    if (changes.status && !['active', 'inactive'].includes(changes.status)) throw new Error('Select a valid admin account status');
+    if (changes.name !== undefined && !clean(changes.name)) throw new Error('Admin name cannot be empty');
+    const role = changes.role ? options.roleRows.find((item) => item.display_name === changes.role) : null;
+    if (changes.role && !role) throw new Error('Select a valid admin role');
+    if (changes.email && clean(changes.email).toLowerCase() !== admin.email.toLowerCase()) throw new Error('An admin’s email address is managed by their own sign-in account and cannot be changed here');
+    let ranges = admin.allowedIpRanges;
+    if (changes.allowedIpRanges !== undefined) {
+      ranges = [...new Set(changes.allowedIpRanges.map(clean).filter(Boolean))];
+      if (ranges.some((range) => !validIpRange(range))) throw new Error('One or more approved network ranges are invalid');
+    }
+    if (changes.requireApprovedNetwork === true && !ranges.length) throw new Error('Add an approved network before requiring network restrictions');
+    const losesSuperAdmin = admin.status === 'active' && admin.roleName === 'super_admin'
+      && (changes.status === 'inactive' || (role && role.name !== 'super_admin'));
+    const activeSupers = all.filter((item) => item.status === 'active' && item.roleName === 'super_admin');
+    if (losesSuperAdmin && activeSupers.length <= 1) throw new Error('Keep at least one active Super Admin');
+
+    const update = {};
+    if (changes.status) update.status = changes.status === 'active' ? 'active' : 'disabled';
+    if (role) update.role_id = role.id;
+    if (Object.keys(update).length) await one(supabase.from('admin_users').update(update).eq('profile_id', id));
+    if (changes.name !== undefined && clean(changes.name) !== admin.name) await one(supabase.from('profiles').update({ full_name: clean(changes.name) }).eq('id', id));
+    if (changes.allowedIpRanges !== undefined || changes.requireApprovedNetwork !== undefined || changes.twoFactorEnabled !== undefined) {
+      const current = (await getSetting(`admin_access.${id}`, {})) || {};
+      await putSetting(`admin_access.${id}`, {
+        ...current,
+        allowedIpRanges: ranges,
+        ...(changes.requireApprovedNetwork !== undefined ? { requireApprovedNetwork: Boolean(changes.requireApprovedNetwork) } : {}),
+        ...(changes.twoFactorEnabled !== undefined ? { twoFactorEnabled: Boolean(changes.twoFactorEnabled) } : {}),
+      }, 'Admin access restrictions');
+    }
+    invalidate('admins');
+    const after = await DataService.getAdminUser(id);
+    const fields = Object.keys(changes).filter((field) => field !== 'permissions' && field !== 'email');
+    const label = fields.includes('status')
+      ? `${after.status === 'active' ? 'Activated' : 'Deactivated'} admin account: ${after.email}`
+      : `Updated admin access and profile: ${after.email}`;
+    await recordAudit({
+      action: fields.includes('status') ? `admin.account.${after.status}` : 'admin.access.updated', label, category: 'admin',
+      entityType: 'admin', entityId: id, target: `${after.name} · ${after.email}`, changes: diffChanges(admin, after, fields),
+    });
+    return after;
+  },
+
+  /* ----- display settings ----- */
+  async getAdminSettings() {
+    const ctx = await adminContext();
+    let local = {};
+    try { local = JSON.parse(localStorage.getItem(LOCAL_PREFS_KEY) || '{}') || {}; } catch { local = {}; }
+    const prefs = await one(supabase.from('user_preferences').select('timezone,default_usage_range').eq('profile_id', ctx.userId).maybeSingle());
+    const settings = {
+      ...DEFAULT_ADMIN_SETTINGS,
+      ...(ADMIN_SETTINGS_OPTIONS.dateFormats.some((option) => option.value === local.dateFormat) ? { dateFormat: local.dateFormat } : {}),
+      ...(prefs && ADMIN_SETTINGS_OPTIONS.timeZones.some((option) => option.value === prefs.timezone) ? { timeZone: prefs.timezone } : {}),
+      ...(prefs && ADMIN_SETTINGS_OPTIONS.ranges.some((option) => option.value === prefs.default_usage_range) ? { defaultRange: prefs.default_usage_range } : {}),
+    };
+    return { settings, options: ADMIN_SETTINGS_OPTIONS };
+  },
+  async saveAdminSettings(changes) {
+    if (!ADMIN_SETTINGS_OPTIONS.timeZones.some((option) => option.value === changes.timeZone)
+      || !ADMIN_SETTINGS_OPTIONS.dateFormats.some((option) => option.value === changes.dateFormat)
+      || !ADMIN_SETTINGS_OPTIONS.ranges.some((option) => option.value === changes.defaultRange)) {
+      throw new Error('Choose a supported time zone, date format, and dashboard range');
+    }
+    const ctx = await adminContext();
+    await one(supabase.from('user_preferences').upsert({ profile_id: ctx.userId, timezone: changes.timeZone, default_usage_range: changes.defaultRange, updated_at: nowIso() }));
+    try { localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify({ dateFormat: changes.dateFormat })); } catch { /* ignore */ }
+    return DataService.getAdminSettings();
+  },
+
+  /* ----- risk ----- */
+  async getRiskAlerts(filters = {}) {
+    const query = clean(filters.q).toLowerCase();
+    return (await riskRecords()).filter((alert) => (!filters.status || filters.status === 'all' || alert.status === filters.status)
+      && (!filters.severity || filters.severity === 'all' || alert.severity === filters.severity)
+      && (!filters.type || filters.type === 'all' || alert.type === filters.type)
+      && (!query || [alert.id, alert.title, alert.merchantName, alert.transactionId, alert.summary].some((value) => String(value || '').toLowerCase().includes(query))));
+  },
+  async updateRiskAlert(id, status, note = '') {
+    const alert = (await riskRecords()).find((item) => item.id === id);
+    if (!alert) throw new Error(`Risk alert not found: ${id}`);
+    if (!['investigating', 'resolved', 'dismissed'].includes(status)) throw new Error('Invalid risk alert status');
+    const allowed = { open: ['investigating', 'resolved', 'dismissed'], investigating: ['resolved', 'dismissed'] };
+    if (!allowed[alert.status]?.includes(status)) throw new Error('This risk alert action is not available for its current status');
+    const cleanNote = clean(note);
+    if (status === 'dismissed' && !cleanNote) throw new Error('Add a reason before dismissing this alert');
+    const ctx = await adminContext();
+    const update = { status };
+    if (status === 'investigating') update.assigned_to = ctx.userId;
+    if (status === 'resolved' || status === 'dismissed') Object.assign(update, { resolved_by: ctx.userId, resolved_at: nowIso(), resolution_note: cleanNote || null });
+    await one(supabase.from('risk_alerts').update(update).eq('id', alert.uuid));
+    await recordAudit({
+      action: `risk.alert.${status}`, label: `Risk alert ${status}`, category: 'security', merchantId: alert.merchantId || null,
+      entityType: 'risk_alert', entityId: alert.uuid, target: `${id} · ${alert.title}`, note: cleanNote,
+      changes: [{ field: 'status', previousValue: alert.status, updatedValue: status }],
+      extra: { previousStatus: alert.status, status },
+    });
+    invalidate('risk');
+    const updated = (await riskRecords()).find((item) => item.id === id);
+    return { ...updated, previousStatus: alert.status };
+  },
+  async getRiskSummary() {
+    const active = (await riskRecords()).filter((alert) => alert.status === 'open' || alert.status === 'investigating');
+    const rank = { critical: 0, high: 1, medium: 2, low: 3 };
+    const groups = active.reduce((result, alert) => {
+      const group = result[alert.type] || { type: alert.type, label: RISK_TITLES[alert.type] || alert.title, count: 0, severity: alert.severity };
+      group.count += 1;
+      if (rank[alert.severity] < rank[group.severity]) group.severity = alert.severity;
+      result[alert.type] = group;
+      return result;
+    }, {});
+    return { openCount: active.length, byType: Object.values(groups) };
+  },
+
+  /* ----- system health ----- */
+  async getSystemHealth(filters = {}) {
+    const since = isoDaysAgo(1);
+    const started = performance.now();
+    const [logs, deliveries, services, providers, attempts, uptime] = await Promise.all([
+      fetchAll(() => supabase.from('api_request_logs').select('id,request_id,method,path,status_code,latency_ms,error_code,created_at').gte('created_at', since).order('created_at', { ascending: false }), { max: 20000 }),
+      rows(supabase.from('webhook_deliveries').select('id,event_type,status,attempt,response_status,duration_ms,error_message,target_url,next_retry_at,delivered_at,created_at').gte('created_at', isoDaysAgo(7)).order('created_at', { ascending: false }).limit(2000)),
+      rows(supabase.from('system_services').select('id,code,name,description,status,last_heartbeat_at,updated_at').order('display_order')),
+      providerRecords(),
+      rows(supabase.from('payment_attempts').select('id,provider_id,status,failure_message,created_at').in('status', ['failed', 'error']).gte('created_at', since).order('created_at', { ascending: false }).limit(200)),
+      rows(supabase.from('service_uptime_daily').select('service_id,uptime_percent,day').gte('day', dayKey(Date.now() - 30 * DAY))),
+    ]);
+    const dbRoundTripMs = Math.round(performance.now() - started);
+    const latencies = logs.map((log) => Number(log.latency_ms)).filter(Number.isFinite).sort((a, b) => a - b);
+    const avg = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
+    const p95 = latencies.length ? latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] : 0;
+    const serverErrors = logs.filter((log) => Number(log.status_code) >= 500);
+    const lastHour = logs.filter((log) => Date.now() - new Date(log.created_at) <= 3600000).length;
+    const apiErrorRate = pct(serverErrors.length, logs.length);
+    const api = {
+      name: 'Core API', status: logs.length ? healthFromRate(apiErrorRate, avg) : 'green',
+      uptime: logs.length ? round1(100 - apiErrorRate) : 100, averageResponseMs: avg, p95ResponseMs: p95,
+      requestsPerMinute: round1(lastHour / 60), failedRequests24h: serverErrors.length, requests24h: logs.length,
+    };
+    const database = {
+      name: 'Primary database', status: dbRoundTripMs > 3000 ? 'yellow' : 'green', uptime: 100,
+      connections: null, connectionLimit: null, replicationLagMs: null, roundTripMs: dbRoundTripMs,
+      detail: `Reachable · ${dbRoundTripMs} ms dashboard query round-trip`,
+    };
+    const day = deliveries.filter((delivery) => new Date(delivery.created_at) >= new Date(since));
+    const delivered = day.filter((delivery) => delivery.status === 'succeeded');
+    const failedDay = day.filter((delivery) => ['failed', 'abandoned'].includes(delivery.status));
+    const pendingDeliveries = deliveries.filter((delivery) => ['pending', 'retrying'].includes(delivery.status));
+    const deliveryRate = pct(delivered.length, delivered.length + failedDay.length) || (day.length ? 0 : 100);
+    const durations = delivered.map((delivery) => Number(delivery.duration_ms)).filter(Number.isFinite);
+    const webhook = {
+      name: 'Webhook delivery', status: !day.length ? 'green' : deliveryRate >= 98 ? 'green' : deliveryRate >= 90 ? 'yellow' : 'red',
+      deliveryRate, pending: pendingDeliveries.length, failed24h: failedDay.length,
+      averageDeliveryMs: durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0,
+    };
+    const oldestPending = pendingDeliveries.reduce((oldest, delivery) => Math.min(oldest, new Date(delivery.created_at).getTime()), Date.now());
+    const jobs = {
+      name: 'Background jobs', status: pendingDeliveries.some((delivery) => delivery.status === 'retrying') ? 'yellow' : 'green',
+      queued: pendingDeliveries.filter((delivery) => delivery.status === 'pending').length,
+      running: pendingDeliveries.filter((delivery) => delivery.status === 'retrying').length,
+      failed24h: failedDay.length,
+      oldestQueuedMinutes: pendingDeliveries.length ? Math.round((Date.now() - oldestPending) / 60000) : 0,
+    };
+    const backgroundJobs = pendingDeliveries.slice(0, 10).map((delivery) => ({
+      id: String(delivery.id).slice(0, 8), name: `Webhook ${delivery.event_type}`, queue: 'webhook-delivery',
+      status: delivery.status === 'retrying' ? 'running' : 'queued', lastRunAt: delivery.created_at, durationMs: Number(delivery.duration_ms) || 0,
+    }));
+    const uptimeByService = uptime.reduce((map, row) => {
+      const list = map.get(row.service_id) || [];
+      list.push(Number(row.uptime_percent));
+      map.set(row.service_id, list);
+      return map;
+    }, new Map());
+    const servers = services.map((service) => {
+      const values = uptimeByService.get(service.id) || [];
+      return {
+        id: service.code, name: service.name, status: SERVICE_HEALTH[service.status] || 'yellow',
+        cpuPercent: null, memoryPercent: null, diskPercent: null,
+        detail: `${service.status.replace(/_/g, ' ')}${values.length ? ` · ${round1(values.reduce((a, b) => a + b, 0) / values.length)}% uptime (30d)` : ''}${service.last_heartbeat_at ? ` · heartbeat ${new Date(service.last_heartbeat_at).toLocaleString('en-GB')}` : ''}`,
       };
-      ADMIN_USERS.push(admin);
-      recordAudit({
-        eventType: 'admin.account.invited', category: 'admin',
-        action: `Invited admin account: ${admin.email}`, target: `${admin.name} · ${admin.id}`,
-        changes: [
-          { field: 'status', previousValue: null, updatedValue: 'inactive · invitation pending' },
-          { field: 'role', previousValue: null, updatedValue: admin.role },
-          { field: 'permissions', previousValue: null, updatedValue: admin.permissions },
-          { field: 'twoFactorRequired', previousValue: null, updatedValue: admin.twoFactorRequired },
-        ],
+    });
+    const failedRequests = serverErrors.slice(0, 10).map((log) => ({
+      id: log.request_id || String(log.id), at: log.created_at, method: log.method, route: log.path, statusCode: Number(log.status_code),
+      durationMs: Number(log.latency_ms) || 0, requestId: log.request_id || String(log.id), message: log.error_code || 'Server error',
+    }));
+    const webhooks = deliveries.slice(0, 10).map((delivery) => ({
+      id: String(delivery.id).slice(0, 8), event: delivery.event_type,
+      destination: delivery.target_url ? (() => { try { return new URL(delivery.target_url).host; } catch { return 'merchant endpoint'; } })() : 'merchant endpoint',
+      status: delivery.status === 'succeeded' ? 'delivered' : delivery.status, attempts: Number(delivery.attempt) || 1,
+      durationMs: Number(delivery.duration_ms) || 0, updatedAt: delivery.delivered_at || delivery.created_at,
+    }));
+    const providerNames = new Map(providers.map((provider) => [provider.id, provider.name]));
+    const errorLogs = [
+      ...serverErrors.map((log) => ({ id: `API-${log.id}`, at: log.created_at, level: Number(log.status_code) >= 503 ? 'critical' : 'error', service: 'gateway-api', message: `${log.method} ${log.path} returned ${log.status_code}${log.error_code ? ` (${log.error_code})` : ''}`, requestId: log.request_id || String(log.id) })),
+      ...logs.filter((log) => Number(log.status_code) >= 400 && Number(log.status_code) < 500).slice(0, 50).map((log) => ({ id: `API-${log.id}`, at: log.created_at, level: 'warning', service: 'gateway-api', message: `${log.method} ${log.path} returned ${log.status_code}${log.error_code ? ` (${log.error_code})` : ''}`, requestId: log.request_id || String(log.id) })),
+      ...failedDay.map((delivery) => ({ id: `WH-${String(delivery.id).slice(0, 8)}`, at: delivery.created_at, level: delivery.status === 'abandoned' ? 'critical' : 'error', service: 'webhook-worker', message: `Webhook ${delivery.event_type} ${delivery.status}${delivery.error_message ? `: ${delivery.error_message}` : delivery.response_status ? ` (HTTP ${delivery.response_status})` : ''}`, requestId: String(delivery.id).slice(0, 8) })),
+      ...attempts.map((attempt) => ({ id: `PA-${String(attempt.id).slice(0, 8)}`, at: attempt.created_at, level: attempt.status === 'error' ? 'error' : 'warning', service: `provider:${providerNames.get(String(attempt.provider_id)) || 'unknown'}`, message: `Payment attempt ${attempt.status}${attempt.failure_message ? `: ${attempt.failure_message}` : ''}`, requestId: String(attempt.id).slice(0, 8) })),
+    ].sort((a, b) => new Date(b.at) - new Date(a.at));
+    const query = clean(filters.q).toLowerCase();
+    const filteredLogs = errorLogs.filter((log) => (!filters.level || filters.level === 'all' || log.level === filters.level)
+      && (!query || [log.id, log.level, log.service, log.message, log.requestId].some((value) => String(value).toLowerCase().includes(query)))).slice(0, 100);
+    const now = Date.now();
+    const performanceSeries = Array.from({ length: 6 }, (_, i) => {
+      const start = now - (6 - i) * 4 * 3600000;
+      const bucket = logs.filter((log) => {
+        const at = new Date(log.created_at).getTime();
+        return at >= start && at < start + 4 * 3600000;
       });
-      return delay(admin);
-    },
-    /** PATCH /admin/users/:id — enforce role, permission, and self-deactivation rules server-side. */
-    updateAdminUser(id, changes) {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/admin/users/${encodeURIComponent(id)}`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(changes),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /admin/users/${id}`);
-          return res.json();
-        });
-      }
-      const admin = ADMIN_USERS.find((item) => item.id === id);
-      if (!admin) return Promise.reject(new Error(`Admin user not found: ${id}`));
-      const normalizedChanges = structuredCloneSafe(changes);
-      if (id === 'adm_1001' && normalizedChanges.status === 'inactive') return Promise.reject(new Error('You cannot deactivate your own account'));
-      if (normalizedChanges.status && !['active', 'inactive'].includes(normalizedChanges.status)) return Promise.reject(new Error('Select a valid admin account status'));
-      if (normalizedChanges.name !== undefined) normalizedChanges.name = String(normalizedChanges.name).trim();
-      if (normalizedChanges.name === '') return Promise.reject(new Error('Admin name cannot be empty'));
-      if (normalizedChanges.role && !ADMIN_ROLES.includes(normalizedChanges.role)) return Promise.reject(new Error('Select a valid admin role'));
-      if (normalizedChanges.email) {
-        normalizedChanges.email = String(normalizedChanges.email).trim().toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedChanges.email)) return Promise.reject(new Error('Enter a valid email address'));
-        if (ADMIN_USERS.some((item) => item.id !== id && item.email.toLowerCase() === normalizedChanges.email)) return Promise.reject(new Error('Another admin account already uses this email'));
-      }
-      if (normalizedChanges.permissions && normalizedChanges.permissions.some((permission) => !ADMIN_PERMISSIONS.some((item) => item.key === permission))) {
-        return Promise.reject(new Error('One or more permissions are invalid'));
-      }
-      if (normalizedChanges.allowedIpRanges !== undefined) {
-        if (!Array.isArray(normalizedChanges.allowedIpRanges)) return Promise.reject(new Error('Approved network ranges must be a list'));
-        normalizedChanges.allowedIpRanges = [...new Set(normalizedChanges.allowedIpRanges.map((range) => String(range).trim()).filter(Boolean))];
-        if (normalizedChanges.allowedIpRanges.some((range) => !isValidIPv4Range(range))) return Promise.reject(new Error('One or more approved network ranges are invalid'));
-      }
-      const effectiveRanges = normalizedChanges.allowedIpRanges || admin.allowedIpRanges;
-      if (normalizedChanges.requireApprovedNetwork === true && effectiveRanges.length === 0) {
-        return Promise.reject(new Error('Add an approved network before requiring network restrictions'));
-      }
-      const retainsLastSuperAdmin = admin.status === 'active'
-        && admin.role === 'Super Admin'
-        && admin.permissions.includes('manage_admins')
-        && (normalizedChanges.status === 'inactive'
-          || normalizedChanges.role && normalizedChanges.role !== 'Super Admin'
-          || normalizedChanges.permissions && !normalizedChanges.permissions.includes('manage_admins'));
-      const activeSuperAdmins = ADMIN_USERS.filter((item) => item.status === 'active'
-        && item.role === 'Super Admin' && item.permissions.includes('manage_admins'));
-      if (retainsLastSuperAdmin && activeSuperAdmins.length <= 1) return Promise.reject(new Error('Keep at least one active Super Admin with admin-management permission'));
-      const previousValues = Object.fromEntries(Object.keys(normalizedChanges).map((field) => [field, structuredCloneSafe(admin[field] ?? null)]));
-      Object.assign(admin, normalizedChanges);
-      if (normalizedChanges.status === 'active' && admin.invitationStatus === 'pending') admin.invitationStatus = 'accepted';
-      const fields = Object.keys(normalizedChanges);
-      const action = fields.includes('status')
-        ? `${admin.status === 'active' ? 'Activated' : 'Deactivated'} admin account: ${admin.email}`
-        : fields.includes('twoFactorEnabled')
-          ? `${admin.twoFactorEnabled ? 'Enabled' : 'Disabled'} admin two-factor authentication: ${admin.email}`
-          : `Updated admin access and profile: ${admin.email}`;
-      const currentValues = Object.fromEntries(fields.map((field) => [field, structuredCloneSafe(admin[field] ?? null)]));
-      recordAudit({
-        eventType: fields.includes('status') ? `admin.account.${admin.status}` : fields.includes('twoFactorEnabled') ? 'admin.mfa.updated' : 'admin.access.updated',
-        category: 'admin', action, target: `${admin.name} · ${admin.id}`,
-        changes: auditChanges(previousValues, currentValues, fields),
-      });
-      return delay(admin);
-    },
-    /** GET /merchants?status=&q= */
-    getMerchants(filters = {}) {
-      if (!USE_MOCK) return http('/merchants', filters);
-      const query = String(filters.q || '').trim().toLowerCase();
-      const rows = MERCHANTS.filter((merchant) => {
-        const statusMatch = !filters.status || filters.status === 'all' || merchant.status === filters.status;
-        const queryMatch = !query || [merchant.name, merchant.owner, merchant.email, merchant.id].some((value) => value.toLowerCase().includes(query));
-        return statusMatch && queryMatch;
-      });
-      return delay(rows);
-    },
-    /** GET /merchants/:id */
-    getMerchant(id) {
-      if (!USE_MOCK) return http(`/merchants/${encodeURIComponent(id)}`);
-      const merchant = MERCHANTS.find((item) => item.id === id);
-      if (!merchant) return Promise.reject(new Error(`Merchant not found: ${id}`));
-      return delay(merchant);
-    },
-    /** PATCH /merchants/:id — mock mutations are session-only. */
-    updateMerchant(id, changes) {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/merchants/${encodeURIComponent(id)}`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify(changes),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /merchants/${id}`);
-          return res.json();
-        });
-      }
-      const merchant = MERCHANTS.find((item) => item.id === id);
-      if (!merchant) return Promise.reject(new Error(`Merchant not found: ${id}`));
-      const previousValues = Object.fromEntries(Object.keys(changes).map((field) => [field, structuredCloneSafe(merchant[field] ?? null)]));
-      Object.assign(merchant, structuredCloneSafe(changes));
-      const field = Object.keys(changes)[0];
-      const auditAction = field === 'applicationStatus'
-        ? `${changes.applicationStatus === 'approved' ? 'Approved' : 'Rejected'} merchant application: ${merchant.name}`
-        : field === 'verificationStatus' ? `Verified business information: ${merchant.name}`
-          : field === 'status' ? `${changes.status === 'suspended' ? 'Suspended' : 'Activated'} merchant: ${merchant.name}`
-            : field === 'permissions' ? `Updated merchant permissions: ${merchant.name}`
-              : `Updated merchant transaction limits: ${merchant.name}`;
-      const currentValues = Object.fromEntries(Object.keys(changes).map((key) => [key, structuredCloneSafe(merchant[key] ?? null)]));
-      const eventType = field === 'applicationStatus'
-        ? `merchant.application.${changes.applicationStatus}`
-        : field === 'status' ? `merchant.account.${changes.status}` : 'merchant.configuration.updated';
-      recordAudit({
-        eventType, category: 'merchant', action: auditAction,
-        target: `${merchant.name} · ${merchant.id}`,
-        changes: auditChanges(previousValues, currentValues),
-      });
-      return delay(merchant);
-    },
-    /** GET /risk-alerts?status=&severity=&type=&q= */
-    getRiskAlerts(filters = {}) {
-      if (!USE_MOCK) return http('/risk-alerts', filters);
-      const query = String(filters.q || '').trim().toLowerCase();
-      const rows = RISK_ALERTS.filter((alert) => (!filters.status || filters.status === 'all' || alert.status === filters.status)
-        && (!filters.severity || filters.severity === 'all' || alert.severity === filters.severity)
-        && (!filters.type || filters.type === 'all' || alert.type === filters.type)
-        && (!query || [alert.id, alert.title, alert.merchantName, alert.transactionId, alert.summary].some((value) => value.toLowerCase().includes(query))))
-        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-      return delay(rows);
-    },
-    /** PATCH /risk-alerts/:id */
-    updateRiskAlert(id, status, note = '') {
-      if (!USE_MOCK) {
-        return fetch(`${API_BASE}/risk-alerts/${encodeURIComponent(id)}`, {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ status, note }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /risk-alerts/${id}`);
-          return res.json();
-        });
-      }
-      const alert = RISK_ALERTS.find((item) => item.id === id);
-      if (!alert) return Promise.reject(new Error(`Risk alert not found: ${id}`));
-      if (!['investigating', 'resolved', 'dismissed'].includes(status)) return Promise.reject(new Error('Invalid risk alert status'));
-      const allowedTransitions = { open: ['investigating', 'resolved', 'dismissed'], investigating: ['resolved', 'dismissed'] };
-      if (!allowedTransitions[alert.status]?.includes(status)) return Promise.reject(new Error('This risk alert action is not available for its current status'));
-      const cleanNote = String(note || '').trim();
-      if (status === 'dismissed' && !cleanNote) return Promise.reject(new Error('Add a reason before dismissing this alert'));
-      const previousStatus = alert.status;
-      alert.status = status;
-      alert.reviewHistory = alert.reviewHistory || [];
-      alert.review = { at: new Date().toISOString(), actor: 'Admin', previousStatus, status, note: cleanNote };
-      alert.reviewHistory.push(alert.review);
-      recordAudit({
-        eventType: `risk.alert.${status}`, category: 'security',
-        action: `Risk alert ${status}`, target: `${id} · ${alert.title}`,
-        changes: [{ field: 'status', previousValue: previousStatus, updatedValue: status }],
-      });
-      return delay({ ...alert, previousStatus });
-    },
-    /** GET /risk-alerts/summary */
-    getRiskSummary() {
-      if (!USE_MOCK) return http('/risk-alerts/summary');
-      const active = RISK_ALERTS.filter((alert) => alert.status === 'open' || alert.status === 'investigating');
-      const severityRank = { critical: 0, high: 1, medium: 2, low: 3 };
-      const counts = active.reduce((result, alert) => {
-        const group = result[alert.type] || { type: alert.type, label: alert.title, count: 0, severity: alert.severity };
-        group.count += 1;
-        if (severityRank[alert.severity] < severityRank[group.severity]) group.severity = alert.severity;
-        result[alert.type] = group;
-        return result;
-      }, {});
-      return delay({ openCount: active.length, byType: Object.values(counts) });
-    },
-    /** GET /system/health?level=&q= — returns operational metrics with sensitive fields excluded. */
-    getSystemHealth(filters = {}) {
-      if (!USE_MOCK) return http('/system/health', filters);
-      const providers = PROVIDERS.filter((provider) => provider.isEnabled).map((provider) => ({
-        id: provider.id,
-        name: provider.name,
-        status: provider.status === 'online' ? 'green' : provider.status === 'degraded' ? 'yellow' : 'red',
-        uptime: provider.uptime,
-        averageResponseMs: provider.avgLatencyMs,
-        successRate: provider.successRate,
-        failureRate: provider.failureRate,
-      }));
-      const query = String(filters.q || '').trim().toLowerCase();
-      const severityRank = { green: 0, yellow: 1, red: 2 };
-      const statuses = [
-        SYSTEM_HEALTH.api.status,
-        SYSTEM_HEALTH.database.status,
-        SYSTEM_HEALTH.webhook.status,
-        SYSTEM_HEALTH.jobs.status,
-        ...SYSTEM_HEALTH.servers.map((server) => server.status),
-        ...providers.map((provider) => provider.status),
-      ];
-      const status = statuses.reduce((worst, current) => (
-        severityRank[current] > severityRank[worst] ? current : worst
-      ), 'green');
-      const errorLogs = SYSTEM_HEALTH.errorLogs.filter((log) => (
-        (!filters.level || filters.level === 'all' || log.level === filters.level)
-        && (!query || [log.id, log.level, log.service, log.message, log.requestId].some((value) => value.toLowerCase().includes(query)))
-      ));
-      return delay({
-        ...structuredCloneSafe(SYSTEM_HEALTH),
-        status,
-        providers,
-        errorLogs,
-        capturedAt: new Date().toISOString(),
-        demo: true,
-      });
-    },
-    /** GET /activity?limit=4 */
-    getRecentActivity(limit = 4) {
-      return USE_MOCK ? delay(ACTIVITY.slice(0, limit)) : http('/activity', { limit });
-    },
-    /** GET /audit-logs?limit=4 */
-    getAuditLogs(limit = 4) {
-      return USE_MOCK
-        ? delay([...AUDIT_LOGS].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit))
-        : http('/audit-logs', { limit });
-    },
-    /** GET /security/audit-logs?category=&outcome=&q=&from=&to= */
-    getSecurityAuditLogs(filters = {}) {
-      if (!USE_MOCK) return http('/security/audit-logs', filters);
-      const all = [...AUDIT_LOGS].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-      const query = String(filters.q || '').trim().toLowerCase();
-      const logs = all.filter((entry) => {
-        const date = entry.createdAt.slice(0, 10);
-        return (!filters.category || filters.category === 'all' || entry.category === filters.category)
-          && (!filters.outcome || filters.outcome === 'all' || entry.outcome === filters.outcome)
-          && (!filters.from || date >= filters.from)
-          && (!filters.to || date <= filters.to)
-          && (!query || [entry.id, entry.eventType, entry.category, entry.action, entry.actorName, entry.actorId, entry.target, entry.ipAddress]
-            .some((value) => String(value || '').toLowerCase().includes(query)));
-      });
-      const summary = logs.reduce((result, entry) => {
-        result.total += 1;
-        if (entry.outcome === 'failure') result.failed += 1;
-        if (entry.category === 'authentication') result.authEvents += 1;
-        if (entry.category === 'admin') result.adminChanges += 1;
-        return result;
-      }, { total: 0, failed: 0, authEvents: 0, adminChanges: 0 });
-      return delay({ logs, summary, total: logs.length, demo: true });
-    },
-    /** POST /security/auth-events — never send password, MFA secret, or raw credentials. */
-    recordAdminAuthEvent(eventType, details = {}) {
-      const allowedEvents = {
-        login: { eventType: 'auth.login', action: 'Admin signed in', outcome: 'success' },
-        logout: { eventType: 'auth.logout', action: 'Admin signed out', outcome: 'success' },
-        failed_login: { eventType: 'auth.login.failed', action: 'Admin sign-in failed', outcome: 'failure' },
+      const bucketLatency = bucket.map((log) => Number(log.latency_ms)).filter(Number.isFinite);
+      return {
+        label: new Date(start + DHAKA_OFFSET).toISOString().slice(11, 16),
+        responseMs: bucketLatency.length ? Math.round(bucketLatency.reduce((a, b) => a + b, 0) / bucketLatency.length) : 0,
+        errorRate: pct(bucket.filter((log) => Number(log.status_code) >= 500).length, bucket.length),
+        requestsPerMinute: round1(bucket.length / 240),
       };
-      const event = allowedEvents[eventType];
-      if (!event) return Promise.reject(new Error('Unsupported admin authentication event'));
-      const safeDetails = {
-        actorName: eventType === 'failed_login'
-          ? `Unknown admin · ${maskAdminEmail(details.email)}`
-          : String(details.actorName || 'Ayesha Rahman'),
-        actorId: eventType === 'failed_login' ? 'unknown' : String(details.actorId || 'adm_1001'),
-        ipAddress: String(details.ipAddress || '103.110.45.**').replace(/(\.\d{1,3})$/, '.**'),
-        target: eventType === 'failed_login' ? 'Admin sign-in' : 'Admin session',
-      };
-      if (!USE_MOCK) return Promise.reject(new Error('Authentication events must be recorded by trusted backend authentication middleware'));
-      const record = recordAudit({
-        ...event, ...safeDetails, category: 'authentication', changes: [],
+    });
+    const providerHealth = providers.filter((provider) => provider.isEnabled).map((provider) => ({
+      id: provider.id, name: provider.name,
+      status: provider.status === 'online' ? 'green' : provider.status === 'degraded' || provider.status === 'unknown' ? 'yellow' : 'red',
+      uptime: provider.uptime ?? 0, averageResponseMs: provider.avgLatencyMs ?? 0,
+      successRate: provider.successRate ?? 0, failureRate: provider.failureRate ?? 0,
+    }));
+    const severity = { green: 0, yellow: 1, red: 2 };
+    const status = [api.status, database.status, webhook.status, jobs.status, ...servers.map((server) => server.status), ...providerHealth.filter((provider) => provider.status === 'red').map(() => 'yellow')]
+      .reduce((worst, current) => (severity[current] > severity[worst] ? current : worst), 'green');
+    return {
+      api, database, webhook, jobs, backgroundJobs, servers, failedRequests, webhooks,
+      errorLogs: filteredLogs, performance: performanceSeries, providers: providerHealth, status, capturedAt: nowIso(),
+    };
+  },
+
+  /* ----- activity & audit ----- */
+  async getRecentActivity(limit = 4) {
+    const [txs, merchants, refunds, alerts, audits] = await Promise.all([
+      rows(supabase.from('transactions').select('public_id,status,amount_minor,created_at,customers(full_name),payment_providers(name),merchants(business_name)').order('created_at', { ascending: false }).limit(limit)),
+      rows(supabase.from('merchants').select('id,business_name,status,created_at').is('deleted_at', null).order('created_at', { ascending: false }).limit(limit)),
+      rows(supabase.from('refunds').select('public_id,status,amount_minor,created_at,transactions(public_id,payment_providers(name))').order('created_at', { ascending: false }).limit(limit)),
+      rows(supabase.from('risk_alerts').select('alert_ref,title,amount_minor,created_at').order('created_at', { ascending: false }).limit(limit)),
+      rows(supabase.from('audit_logs').select('id,action,action_label,actor_name,entity_type,created_at').eq('actor_type', 'admin').in('entity_type', ['provider', 'routing']).order('created_at', { ascending: false }).limit(limit)),
+    ]);
+    const fmt = (minor) => `৳ ${major(minor).toLocaleString('en-IN')}`;
+    return [
+      ...txs.map((tx) => ({ id: `tx-${tx.public_id}`, kind: 'transaction', title: `${PAID.includes(tx.status) ? 'Payment received' : FAILED.includes(tx.status) ? 'Payment failed' : 'Payment started'}${tx.customers?.full_name ? ` from ${tx.customers.full_name}` : ''} · ${tx.merchants?.business_name || ''}`, meta: `${fmt(tx.amount_minor)}${tx.payment_providers?.name ? ` via ${tx.payment_providers.name}` : ''}`, status: PAID.includes(tx.status) ? 'success' : FAILED.includes(tx.status) ? 'flagged' : 'updated', createdAt: tx.created_at })),
+      ...merchants.map((merchant) => ({ id: `m-${merchant.id}`, kind: 'merchant', title: `New merchant registered: ${merchant.business_name}`, meta: merchant.status === 'pending' ? 'Awaiting approval' : '', status: 'active', createdAt: merchant.created_at })),
+      ...refunds.map((refund) => ({ id: `rf-${refund.public_id}`, kind: 'refund', title: `Refund ${refund.status === 'succeeded' ? 'completed' : refund.status} for ${refund.transactions?.public_id || refund.public_id}`, meta: `${fmt(refund.amount_minor)}${refund.transactions?.payment_providers?.name ? ` via ${refund.transactions.payment_providers.name}` : ''}`, status: refund.status === 'succeeded' ? 'success' : refund.status === 'failed' ? 'flagged' : 'updated', createdAt: refund.created_at })),
+      ...alerts.map((alert) => ({ id: `ra-${alert.alert_ref}`, kind: 'risk', title: `Risk alert: ${alert.title}`, meta: alert.amount_minor ? fmt(alert.amount_minor) : '', status: 'flagged', createdAt: alert.created_at })),
+      ...audits.map((row) => ({ id: `au-${row.id}`, kind: row.entity_type === 'routing' ? 'routing' : 'provider', title: row.action_label || row.action, meta: row.actor_name ? `by ${row.actor_name}` : '', status: 'updated', createdAt: row.created_at })),
+    ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, limit);
+  },
+  async getAuditLogs(limit = 4) {
+    return cached(`audit:${limit}`, 5000, async () => (await rows(supabase.from('audit_logs').select(AUDIT_SELECT).order('created_at', { ascending: false }).limit(limit))).map(mapAudit));
+  },
+  async getSecurityAuditLogs(filters = {}) {
+    let query = supabase.from('audit_logs').select(AUDIT_SELECT).order('created_at', { ascending: false }).limit(1000);
+    if (filters.from) query = query.gte('created_at', dayStartIso(filters.from));
+    if (filters.to) query = query.lt('created_at', new Date(Date.parse(dayStartIso(filters.to)) + DAY).toISOString());
+    const q = clean(filters.q).toLowerCase();
+    const logs = (await rows(query)).map(mapAudit).filter((entry) => (!filters.category || filters.category === 'all' || entry.category === filters.category)
+      && (!filters.outcome || filters.outcome === 'all' || entry.outcome === filters.outcome)
+      && (!q || [entry.id, entry.eventType, entry.category, entry.action, entry.actorName, entry.actorId, entry.target, entry.ipAddress].some((value) => String(value || '').toLowerCase().includes(q))));
+    const summary = logs.reduce((result, entry) => {
+      result.total += 1;
+      if (entry.outcome === 'failure') result.failed += 1;
+      if (entry.category === 'authentication') result.authEvents += 1;
+      if (entry.category === 'admin') result.adminChanges += 1;
+      return result;
+    }, { total: 0, failed: 0, authEvents: 0, adminChanges: 0 });
+    return { logs, summary, total: logs.length };
+  },
+  /** Records sign-in / sign-out for the signed-in admin (shown in login history and the audit log). */
+  async recordAdminAuthEvent(eventType) {
+    const events = { login: ['auth.login', 'Admin signed in'], logout: ['auth.logout', 'Admin signed out'] };
+    const event = events[eventType];
+    if (!event) throw new Error('Unsupported admin authentication event');
+    const ctx = await adminContext();
+    let aal2 = false;
+    try { aal2 = (await supabase.auth.mfa.getAuthenticatorAssuranceLevel()).data?.currentLevel === 'aal2'; } catch { aal2 = false; }
+    await recordAudit({
+      action: event[0], label: event[1], category: 'authentication', entityType: 'admin_session', entityId: ctx.userId, target: 'Admin session',
+      extra: { device: deviceLabel(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, aal2 },
+    });
+    if (eventType === 'login') {
+      try { await supabase.from('profiles').update({ last_login_at: nowIso() }).eq('id', ctx.userId); } catch { /* non-critical */ }
+    }
+    return { ok: true };
+  },
+
+  /* ----- notifications & alert preferences ----- */
+  getNotifications() { return cached('notifications', 5000, buildNotifications); },
+  async getAlertPreferences() {
+    return { preferences: await alertPreferences(), rules: ALERT_PREFERENCE_RULES };
+  },
+  async saveAlertPreferences(preferences) {
+    const keys = Object.keys(ALERT_PREFERENCE_RULES);
+    if (!preferences || keys.some((key) => !preferences[key]) || Object.keys(preferences).some((key) => !ALERT_PREFERENCE_RULES[key])) throw new Error('Invalid alert preference categories');
+    const next = {};
+    for (const [key, rule] of Object.entries(ALERT_PREFERENCE_RULES)) {
+      const value = preferences[key];
+      if (typeof value.enabled !== 'boolean' || typeof value.inApp !== 'boolean' || typeof value.email !== 'boolean') throw new Error(`Invalid delivery preferences for ${rule.label}`);
+      next[key] = { enabled: value.enabled, inApp: value.inApp, email: value.email };
+      for (const threshold of [rule.threshold, rule.secondaryThreshold].filter(Boolean)) {
+        const number = Number(value[threshold.field]);
+        if (!Number.isFinite(number) || number < threshold.min || number > threshold.max) throw new Error(`${threshold.label} must be between ${threshold.min} and ${threshold.max}`);
+        next[key][threshold.field] = number;
+      }
+    }
+    const ctx = await adminContext();
+    await putSetting(`alert_preferences.${ctx.userId}`, next, 'Admin alert preferences');
+    invalidate('notifications');
+    return { preferences: next, rules: ALERT_PREFERENCE_RULES };
+  },
+  async markNotificationRead(id) {
+    const set = readSet();
+    set.add(id);
+    saveReadSet(set);
+    if (String(id).startsWith('db-')) {
+      await supabase.from('notifications').update({ read_at: nowIso() }).eq('id', String(id).slice(3));
+    }
+    invalidate('notifications');
+    return { ok: true };
+  },
+  async markAllNotificationsRead() {
+    const list = await buildNotifications();
+    const set = readSet();
+    list.forEach((item) => set.add(item.id));
+    saveReadSet(set);
+    const dbIds = list.filter((item) => item.dbId && !item.read).map((item) => item.dbId);
+    if (dbIds.length) await supabase.from('notifications').update({ read_at: nowIso() }).in('id', dbIds);
+    invalidate('notifications');
+    return { ok: true };
+  },
+
+  /* ----- global search ----- */
+  async search(q) {
+    const s = clean(q);
+    if (!s) return [];
+    const pages = [
+      ['Page', 'Financial Management & Settlement Monitoring', 'finance'], ['Page', 'Refund & Dispute Management', 'refunds'],
+      ['Page', 'Audit Logs', 'audit'], ['Page', 'Notification & Alert Management', 'alerts'], ['Page', 'My Admin Profile', 'profile'],
+      ['Page', 'System Monitor', 'monitor'], ['Page', 'Settings', 'settings'], ['Page', 'Smart Routing', 'routing'],
+      ['Page', 'Reconciliation', 'reconciliation'], ['Page', 'Risk & Fraud Monitoring', 'risk'], ['Page', 'Admin Users', 'admin-users'],
+    ].filter(([, label]) => label.toLowerCase().includes(s.toLowerCase())).map(([type, label, page]) => ({ type, label, page }));
+    const [merchants, txs, providers] = await Promise.all([
+      rows(supabase.from('merchants').select('business_name,merchant_code').or(`business_name.ilike.${like(s)},merchant_code.ilike.${like(s)}`).is('deleted_at', null).limit(4)),
+      rows(supabase.from('transactions').select('public_id,amount_minor,status').or(`public_id.ilike.${like(s)},merchant_order_ref.ilike.${like(s)}`).order('created_at', { ascending: false }).limit(4)),
+      rows(supabase.from('payment_providers').select('name').ilike('name', like(s)).limit(3)),
+    ]);
+    return [
+      ...merchants.map((merchant) => ({ type: 'Merchant', label: `${merchant.business_name} · ${merchant.merchant_code}`, page: 'merchants' })),
+      ...txs.map((tx) => ({ type: 'Transaction', label: `${tx.public_id} · ৳ ${major(tx.amount_minor).toLocaleString('en-IN')} · ${uiTxStatus(tx.status)}`, page: 'transactions', id: tx.public_id })),
+      ...providers.map((provider) => ({ type: 'Provider', label: provider.name, page: 'providers' })),
+      ...pages,
+    ].slice(0, 8);
+  },
+
+  /* ----- realtime ----- */
+  /** Subscribes to row changes on the realtime-enabled tables. Returns an unsubscribe function. */
+  subscribe(onChange) {
+    const channel = supabase.channel('admin-dashboard-live');
+    ['transactions', 'refunds', 'merchants', 'payment_attempts', 'webhook_deliveries'].forEach((table) => {
+      channel.on('postgres_changes', { event: '*', schema: 'public', table }, () => {
+        invalidate(table === 'merchants' ? 'merchants' : table === 'refunds' ? 'refunds' : 'tx:', 'providers', 'notifications', 'merchants:context');
+        onChange(table);
       });
-      const admin = ADMIN_USERS.find((item) => item.id === record.actorId);
-      if (admin) {
-        admin.loginHistory.unshift({
-          at: record.createdAt,
-          location: 'Dhaka, Bangladesh',
-          ipAddress: record.ipAddress,
-          device: 'Dashboard session',
-          outcome: eventType === 'login' ? 'Success · signed in' : 'Success · signed out',
-          twoFactor: admin.twoFactorEnabled,
-        });
-      }
-      return delay(record);
-    },
-    /** GET /notifications */
-    getNotifications() {
-      return USE_MOCK ? delay(NOTIFICATIONS) : http('/notifications');
-    },
-    /** GET /notifications/preferences */
-    getAlertPreferences() {
-      return USE_MOCK
-        ? delay({ preferences: ALERT_PREFERENCES, rules: ALERT_PREFERENCE_RULES })
-        : http('/notifications/preferences');
-    },
-    /** PATCH /notifications/preferences */
-    saveAlertPreferences(preferences) {
-      if (!USE_MOCK) {
-        return fetch(API_BASE + '/notifications/preferences', {
-          method: 'PATCH', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          credentials: 'include', body: JSON.stringify({ preferences }),
-        }).then(async (res) => {
-          if (!res.ok) throw new Error(`API ${res.status}: /notifications/preferences`);
-          return res.json();
-        });
-      }
-      const keys = Object.keys(ALERT_PREFERENCE_RULES);
-      if (!preferences || keys.some((key) => !preferences[key]) || Object.keys(preferences).some((key) => !ALERT_PREFERENCE_RULES[key])) {
-        return Promise.reject(new Error('Invalid alert preference categories'));
-      }
-      const next = {};
-      for (const [key, rule] of Object.entries(ALERT_PREFERENCE_RULES)) {
-        const value = preferences[key];
-        if (typeof value.enabled !== 'boolean' || typeof value.inApp !== 'boolean' || typeof value.email !== 'boolean') {
-          return Promise.reject(new Error(`Invalid delivery preferences for ${rule.label}`));
-        }
-        next[key] = { enabled: value.enabled, inApp: value.inApp, email: value.email };
-        for (const threshold of [rule.threshold, rule.secondaryThreshold].filter(Boolean)) {
-          const number = Number(value[threshold.field]);
-          if (!Number.isFinite(number) || number < threshold.min || number > threshold.max) {
-            return Promise.reject(new Error(`${threshold.label} must be between ${threshold.min} and ${threshold.max}`));
-          }
-          next[key][threshold.field] = number;
-        }
-      }
-      Object.keys(ALERT_PREFERENCES).forEach((key) => delete ALERT_PREFERENCES[key]);
-      Object.assign(ALERT_PREFERENCES, next);
-      return delay({ preferences: ALERT_PREFERENCES, rules: ALERT_PREFERENCE_RULES, demo: true });
-    },
-    /** PATCH /notifications/:id/read */
-    async markNotificationRead(id) {
-      if (USE_MOCK) {
-        const notification = NOTIFICATIONS.find((item) => item.id === id);
-        if (!notification) throw new Error(`Notification not found: ${id}`);
-        notification.read = true;
-        return delay({ ok: true });
-      }
-      const res = await fetch(API_BASE + `/notifications/${encodeURIComponent(id)}/read`, { method: 'PATCH', credentials: 'include' });
-      if (!res.ok) throw new Error(`API ${res.status}: /notifications/${encodeURIComponent(id)}/read`);
-      return res.json();
-    },
-    /** POST /notifications/read-all */
-    async markAllNotificationsRead() {
-      if (USE_MOCK) { NOTIFICATIONS.forEach((n) => (n.read = true)); return delay({ ok: true }); }
-      const res = await fetch(API_BASE + '/notifications/read-all', { method: 'POST', credentials: 'include' });
-      if (!res.ok) throw new Error(`API ${res.status}: /notifications/read-all`);
-      return res.json();
-    },
-    /** GET /search?q= */
-    search(q) {
-      if (!USE_MOCK) return http('/search', { q });
-      const s = q.trim().toLowerCase();
-      return Promise.resolve(s ? SEARCH_INDEX.filter((r) => r.label.toLowerCase().includes(s) || r.type.toLowerCase().includes(s)).slice(0, 8) : []);
-    },
-  };
+    });
+    channel.subscribe();
+    return () => { supabase.removeChannel(channel); };
+  },
+};
 
 export default DataService;

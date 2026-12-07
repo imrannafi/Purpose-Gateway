@@ -160,7 +160,7 @@ export default function ProviderManagement() {
       await render();
     } catch (err) {
       console.error(err);
-      toast(err.message === SAME_PROVIDER_ERROR ? err.message : 'Unable to save provider configuration');
+      toast(err.message || 'Unable to save provider configuration');
     }
   };
 
@@ -222,7 +222,7 @@ export default function ProviderManagement() {
       }
     } catch (err) {
       console.error(err);
-      toast(err.message === SAME_PROVIDER_ERROR ? err.message : 'Unable to save provider configuration');
+      toast(err.message || 'Unable to save provider configuration');
     }
   };
 
@@ -253,7 +253,7 @@ export default function ProviderManagement() {
     <>
       <header className="provider-page-head">
         <div><p className="merchant-eyebrow">PAYMENT OPERATIONS</p><h1>Payment Provider Management</h1><p>Configure provider connections, routing, limits, and integration health.</p></div>
-        <div className="provider-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · changes reset on reload</span><button type="button" className="merchant-btn merchant-btn--primary provider-add-button" onClick={openAddPanel}><Icon name="plus" /> Add provider</button></div>
+        <div className="provider-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Live data · changes are saved and audited</span><button type="button" className="merchant-btn merchant-btn--primary provider-add-button" onClick={openAddPanel}><Icon name="plus" /> Add provider</button></div>
       </header>
       <div className="merchant-summary provider-summary">
         <SummaryCard icon="server" color="blue" label="Enabled providers" value={`${nfIN.format(enabled.length)} / ${nfIN.format(providers.length)}`} />

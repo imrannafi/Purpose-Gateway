@@ -185,7 +185,7 @@ export default function MerchantManagement() {
     <>
       <header className="merchant-page-head">
         <div><p className="merchant-eyebrow">MERCHANT OPERATIONS</p><h1>Merchant Management</h1><p>Review applications, monitor account health, and manage merchant access.</p></div>
-        <span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · changes reset on reload</span>
+        <span className="merchant-demo-note"><Icon name="alert" /> Live data · changes are saved and audited</span>
       </header>
       <div className="merchant-summary">
         <SummaryCard icon="users" color="blue" label="Merchant records" value={nfIN.format(merchants.length)} />
@@ -247,7 +247,7 @@ export default function MerchantManagement() {
               ))
               : <EmptyRow colSpan={6}>No merchants match your search.</EmptyRow>}
           </tbody></table></div>
-        <p className="merchant-record-note">Showing {visible.length} of {merchants.length} demo merchant records.</p>
+        <p className="merchant-record-note">Showing {visible.length} of {merchants.length} merchant accounts. Transaction limits and permissions are stored as admin policy.</p>
       </section>
       {profile && <MerchantProfileDialog merchant={profile} onAction={onAction} onSubmit={onSubmit} onClose={closeProfile} />}
     </>

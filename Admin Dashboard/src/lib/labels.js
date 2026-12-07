@@ -23,19 +23,22 @@ export const integrationLabel = (value) => ({
 
 export const routingMethodMeta = {
   any: { label: 'Any payment method', type: '' },
-  bkash: { label: 'bKash', type: 'mfs' },
-  nagad: { label: 'Nagad', type: 'mfs' },
-  rocket: { label: 'Rocket', type: 'mfs' },
-  upay: { label: 'Upay', type: 'mfs' },
-  visa: { label: 'Visa', type: 'card' },
-  mastercard: { label: 'Mastercard', type: 'card' },
 };
+
+/** Rebuilds the routing method list from the live provider catalogue (called by the data service). */
+export function registerRoutingProviders(providers) {
+  Object.keys(routingMethodMeta).forEach((key) => { if (key !== 'any') delete routingMethodMeta[key]; });
+  providers.filter((provider) => provider.isEnabled).forEach((provider) => {
+    routingMethodMeta[provider.code] = { label: provider.name, type: provider.type };
+  });
+}
 
 export const PROVIDER_TYPE_GROUPS = [
   { type: 'mfs', title: 'Mobile financial services' },
   { type: 'card', title: 'Card networks' },
   { type: 'wallet', title: 'Digital wallets' },
   { type: 'bank', title: 'Bank transfers' },
+  { type: 'group', title: 'Group payments' },
 ];
 
 export const financialStatusLabel = (status) => ({
@@ -98,7 +101,7 @@ export const healthStatusLabel = (status) => ({
   green: 'Healthy', yellow: 'Degraded', red: 'Critical',
 }[status] || status);
 
-export const providerTypeLabel = (type) => ({ mfs: 'Mobile financial service', card: 'Card network', wallet: 'Digital wallet', bank: 'Bank transfer' }[type] || type);
+export const providerTypeLabel = (type) => ({ mfs: 'Mobile financial service', card: 'Card network', wallet: 'Digital wallet', bank: 'Bank transfer', group: 'Group payment' }[type] || type);
 export const providerStatusLabel = (status) => ({ online: 'Available', degraded: 'Degraded', offline: 'Unavailable', unknown: 'Not monitored' }[status] || status);
 export const providerStatusClass = (status) => ({ online: 'online', degraded: 'degraded', offline: 'offline', unknown: 'unknown' }[status] || 'unknown');
 

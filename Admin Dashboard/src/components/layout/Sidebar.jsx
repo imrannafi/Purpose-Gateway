@@ -23,7 +23,7 @@ const NAV_ITEMS = [
 ];
 
 export default function Sidebar({ activePage }) {
-  const { drawerOpen, setDrawer, riskBadge, systemHealth } = useApp();
+  const { drawerOpen, setDrawer, riskBadge, systemHealth, adminProfile } = useApp();
   const userMenuTrigger = useMenuTrigger('profile', 'user');
   const { name, avatar } = useAdminIdentity();
 
@@ -59,7 +59,7 @@ export default function Sidebar({ activePage }) {
       <div className="sidebar__user">
         <button className="user-chip" id="userMenuBtn" {...userMenuTrigger}>
           <span className="avatar avatar--lg">{avatar}</span>
-          <span className="user-chip__text"><strong>{name}</strong><small>Super Admin</small></span>
+          <span className="user-chip__text"><strong>{name}</strong><small>{adminProfile?.role || "Admin"}</small></span>
           <Icon name="chevron" className="chev" />
         </button>
       </div>

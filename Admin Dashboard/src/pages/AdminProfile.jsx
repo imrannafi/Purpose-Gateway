@@ -65,7 +65,7 @@ function AdminProfileForm({ profile, onSaved }) {
     if (selectedAvatar !== null || removeAvatar) changes.avatarDataUrl = selectedAvatar || '';
     try {
       await onSaved(await DataService.updateMyAdminProfile(changes));
-      toast(DataService.isDemoMode() ? 'Profile saved for this demo session' : 'Profile updated');
+      toast('Profile updated');
     } catch (error) {
       console.error(error);
       toast(error.message || 'Unable to save admin profile');

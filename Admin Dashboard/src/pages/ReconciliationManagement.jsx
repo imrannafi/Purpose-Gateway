@@ -130,7 +130,7 @@ export default function ReconciliationManagement() {
     <>
       <header className="provider-page-head reconciliation-page-head">
         <div><p className="merchant-eyebrow">FINANCIAL OPERATIONS · HIGH PRIORITY</p><h1>Reconciliation Management</h1><p>Import provider statements, match records against the internal transaction ledger, and resolve exceptions.</p></div>
-        <div className="reconciliation-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample ledger</span><button type="button" className="merchant-btn merchant-btn--primary" disabled={!selectedBatch} onClick={onReport}><Icon name="file" /> Generate report</button></div>
+        <div className="reconciliation-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Live data · statements saved to the database</span><button type="button" className="merchant-btn merchant-btn--primary" disabled={!selectedBatch} onClick={onReport}><Icon name="file" /> Generate report</button></div>
       </header>
       <div className="merchant-summary reconciliation-summary">
         <SummaryCard icon="file" color="blue" label="Statement batches" value={nfIN.format(summary.batches)} />
@@ -145,7 +145,7 @@ export default function ReconciliationManagement() {
           <label className="reconciliation-file-field">Provider CSV statement<input name="statement" type="file" accept=".csv,text/csv" required /><small>CSV only · maximum 5 MB and 5,000 transaction rows</small></label>
           <button type="submit" className="merchant-btn merchant-btn--primary"><Icon name="plus" /> Import &amp; reconcile</button>
         </form>
-        <p className="reconciliation-safety-note">Imported statements in this demo stay in memory and are cleared on reload. Real provider files must be uploaded over an authenticated, encrypted backend workflow and stored with access controls.</p>
+        <p className="reconciliation-safety-note">Imported statement rows are stored in platform settings (admin-only) and compared against live transactions for the provider. Review decisions are saved and audited.</p>
       </section>
       <section className="card reconciliation-results-panel">
         <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--violet" />Statement comparison</h2><p className="card__sub">{selectedBatch ? `Comparing ${selectedBatch.filename} from ${selectedBatch.providerName}.` : 'Import a provider statement to start reconciliation.'}</p></div>

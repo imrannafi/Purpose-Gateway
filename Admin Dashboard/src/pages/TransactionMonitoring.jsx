@@ -173,7 +173,7 @@ export default function TransactionMonitoring() {
     <>
       <header className="transaction-page-head">
         <div><p className="merchant-eyebrow">PAYMENT OPERATIONS</p><h1>Global Transaction Monitoring</h1><p>Search and investigate platform-wide payment activity, lifecycle events, and duplicate attempts.</p></div>
-        <div className="transaction-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample records</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={onExport}><Icon name="file" /> Export CSV</button></div>
+        <div className="transaction-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Live data · latest 1,000 matching transactions</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={onExport}><Icon name="file" /> Export CSV</button></div>
       </header>
       <div className="merchant-summary transaction-summary">
         <SummaryCard icon="card" color="blue" label="Platform transactions" value={nfIN.format(allTransactions.length)} />
@@ -197,7 +197,7 @@ export default function TransactionMonitoring() {
         </form>
       </section>
       <section className="card transaction-results-panel">
-        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--violet" />Platform transactions</h2><p className="card__sub">Showing {nfIN.format(visible.length)} of {nfIN.format(allTransactions.length)} sample records{filters.duplicatesOnly ? ' · duplicate attempts' : ''}.</p></div><span className="transaction-result-count">{nfIN.format(visible.length)} results</span></header>
+        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--violet" />Platform transactions</h2><p className="card__sub">Showing {nfIN.format(visible.length)} of {nfIN.format(allTransactions.length)} transactions{filters.duplicatesOnly ? ' · duplicate attempts' : ''}.</p></div><span className="transaction-result-count">{nfIN.format(visible.length)} results</span></header>
         {visible.some((transaction) => transaction.duplicateDetected) && <div className="transaction-duplicate-notice"><Icon name="copy" /> Duplicate attempts are grouped by merchant, order reference, and amount. Review the lifecycle before taking action.</div>}
         <div className="merchant-table-wrap"><table className="merchant-table transaction-table"><thead><tr><th>Transaction ID</th><th>Merchant</th><th>Provider</th><th>Amount</th><th>Date</th><th>Status</th><th>Actions</th></tr></thead><tbody>
           {visible.length

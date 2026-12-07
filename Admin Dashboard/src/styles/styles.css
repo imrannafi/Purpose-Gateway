@@ -1729,3 +1729,19 @@ button:disabled, button[aria-disabled="true"] { cursor: not-allowed; }
   .admin-settings-security-grid .merchant-btn { margin-left: 0; }
   .admin-settings-shortcuts > div:last-child { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------- Admin sign-in gate (Supabase Auth) ---------- */
+.admin-auth { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--text); }
+.admin-auth__card { width: min(460px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 32px; box-shadow: 0 24px 60px rgba(20, 18, 43, .08); }
+.admin-auth__brand { display: flex; align-items: center; gap: 12px; font-weight: 700; margin-bottom: 24px; }
+.admin-auth__brand .brand-logo { width: 40px; height: 40px; }
+.admin-auth__brand small { display: block; font-weight: 500; color: var(--muted); font-size: 12px; }
+.admin-auth__title { font-size: 22px; margin: 0 0 8px; }
+.admin-auth__muted { color: var(--muted); margin: 0 0 16px; line-height: 1.5; }
+.admin-auth__form { display: grid; gap: 14px; }
+.admin-auth__form label { display: grid; gap: 6px; font-weight: 600; font-size: 14px; }
+.admin-auth__form input { padding: 11px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+.admin-auth__form input:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+.admin-auth__error { color: var(--red); background: var(--red-soft); border-radius: var(--radius-sm); padding: 8px 12px; margin: 0; }
+.admin-auth__block { width: 100%; justify-content: center; margin-top: 4px; min-height: 42px; font-size: 14px; }
+.admin-auth__code { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px; font-size: 12px; overflow-x: auto; white-space: pre; margin: 0 0 16px; }

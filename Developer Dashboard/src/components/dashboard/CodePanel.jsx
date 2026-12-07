@@ -27,6 +27,7 @@ export default function CodePanel() {
   const { samples, lang, setLang, sandbox, fillKey, setSteps } = usePortal();
   const toast = useToast();
   const [sending, setSending] = useState(false);
+  const [result, setResult] = useState(null);
   const tabRefs = useRef({});
   const src = samples[lang];
 
@@ -41,12 +42,13 @@ export default function CodePanel() {
   const runSandbox = () => {
     if (!sandbox) { toast("Turn on Sandbox Mode to send test requests safely", "error"); return; }
     setSending(true);
+    // Creates a real test-mode payment through the gateway (no money moves).
     api.runSandboxRequest({ language: lang, endpoint: "payments.create" }).then((res) => {
       setSending(false);
-      toast(res.status + " OK · " + res.body.id + " · " + res.latency_ms + " ms");
-      return api.completeOnboardingStep("first_request");
-    }).then((steps) => setSteps(steps, "first_request"))
-      .catch(() => { setSending(false); toast("Sandbox request failed", "error"); });
+      setResult(res);
+      toast(res.status + " Created · " + res.body.id + " · " + res.latency_ms + " ms");
+      return api.completeOnboardingStep("first_request").then((steps) => setSteps(steps, "first_request"));
+    }).catch((err) => { setSending(false); toast(err.message || "Sandbox request failed", "error"); });
   };
 
   return (
@@ -74,6 +76,11 @@ export default function CodePanel() {
         <CopyButton id="copyCode" icon="i-copy" message="Code sample copied" getText={() => fillKey(src || "", true)} />
       </div>
       <pre className="code" tabIndex={0}><code id="codeBlock">{src && <CodeLines src={fillKey(src)} lang={lang} />}</code></pre>
+      {result && result.body.checkout_url && (
+        <p className="code-panel__result" role="status">
+          Test payment <code>{result.body.id}</code> is <strong>{result.body.status}</strong>. <a href={result.body.checkout_url} target="_blank" rel="noopener noreferrer">Open its checkout page</a> to complete it with a sandbox account.
+        </p>
+      )}
       <button className="btn btn--purple btn--pill code-panel__run" id="runSandbox" disabled={sending} onClick={runSandbox}>
         {sending ? "Sending request…" : (
           <>

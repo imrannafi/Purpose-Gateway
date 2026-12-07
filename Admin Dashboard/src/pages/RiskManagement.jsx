@@ -130,7 +130,7 @@ export default function RiskManagement() {
     <>
       <header className="merchant-page-head risk-page-head">
         <div><p className="merchant-eyebrow">PAYMENT SECURITY</p><h1>Risk &amp; Fraud Monitoring</h1><p>Review suspicious transaction, merchant, and login activity. Alerts are investigation signals, not proof of fraud.</p></div>
-        <span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample alerts</span>
+        <span className="merchant-demo-note"><Icon name="alert" /> Live data · signals detected from recent transactions</span>
       </header>
       <div className="merchant-summary risk-summary">
         <SummaryCard icon="alert" color="red" label="Active alerts" value={nfIN.format(stats.active)} />
@@ -168,7 +168,7 @@ export default function RiskManagement() {
             ))
             : <EmptyRow colSpan={8}>No flagged activity matches these filters.</EmptyRow>}
         </tbody></table></div>
-        <p className="risk-footnote">Risk flags are review signals. Duplicate-payment indicators must be checked against provider settlement records before action; the demo does not automatically block payments or accounts.</p>
+        <p className="risk-footnote">Risk flags are review signals. Duplicate-payment indicators must be checked against provider settlement records before action; alerts never block payments or accounts automatically.</p>
       </section>
       {selected && <RiskDetailsDialog alert={selected} onClose={closeDetails} onReview={onReview} />}
     </>

@@ -10,8 +10,7 @@ export const VIEW_META = {
   support: { title: "Support Center" },
   account: { title: "Account" },
   settings: { title: "Settings" },
-  logout: { title: "Sign out", size: "narrow" },
-  signedout: { title: "Signed out", size: "narrow", locked: true, hidden: true }
+  logout: { title: "Sign out", size: "narrow" }
 };
 
 export function isRoutable(name) {

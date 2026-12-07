@@ -5,7 +5,7 @@ import SdksView from "./SdksView";
 import SupportView from "./SupportView";
 import AccountView from "./AccountView";
 import SettingsView from "./SettingsView";
-import { LogoutView, SignedOutView } from "./SessionViews";
+import { LogoutView } from "./SessionViews";
 
 /** View name → component. Titles, sizes and lock state live in viewMeta.js. */
 export const VIEWS = {
@@ -16,6 +16,5 @@ export const VIEWS = {
   support: SupportView,
   account: AccountView,
   settings: SettingsView,
-  logout: LogoutView,
-  signedout: SignedOutView
+  logout: LogoutView
 };

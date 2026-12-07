@@ -62,8 +62,8 @@ export default function LiveStatusCard() {
         <div className="uptime">
           <span className="uptime__icon"><ShieldIcon /></span>
           <div>
-            <div className="uptime__value"><span id="uptimeValue">{status ? status.uptime_30d + "%" : "—"}</span> Uptime</div>
-            <div className="uptime__label">Last 30 Days</div>
+            <div className="uptime__value"><span id="uptimeValue">{status && status.uptime_30d != null ? status.uptime_30d + "%" : "—"}</span> Uptime</div>
+            <div className="uptime__label">{status && status.uptime_30d == null ? "No uptime data yet" : "Last 30 Days"}</div>
           </div>
         </div>
       </div>

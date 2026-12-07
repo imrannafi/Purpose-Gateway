@@ -44,7 +44,7 @@ export function AppProvider({ children }) {
   /* ---------- shell state shared by several views ---------- */
   const [ready, setReady] = useState(false); // true once boot (settings + profile) has finished
   const [adminProfile, setAdminProfile] = useState(null);
-  const [riskBadge, setRiskBadge] = useState(3);
+  const [riskBadge, setRiskBadge] = useState(0);
   const [systemHealth, setSystemHealth] = useState(null);
   const [refreshKeys, setRefreshKeys] = useState(INITIAL_REFRESH);
   const refresh = useCallback((...keys) => {

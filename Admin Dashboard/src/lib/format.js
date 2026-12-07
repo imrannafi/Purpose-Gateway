@@ -36,3 +36,19 @@ export function fmtDateTime(iso, settings = displaySettings) {
 export const capitalize = (value) => value[0].toUpperCase() + value.slice(1);
 
 export const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+/** Rounds a chart maximum up to a "nice" value (1, 2, 2.5, 5 × 10ⁿ) so small real datasets still scale well. */
+export function niceMax(value, minimum = 1) {
+  const max = Math.max(Number(value) || 0, minimum);
+  const magnitude = 10 ** Math.floor(Math.log10(max));
+  const step = [1, 2, 2.5, 5, 10].find((factor) => factor * magnitude >= max) || 10;
+  return step * magnitude;
+}
+
+/** Compact number label for chart axes (1.2k, 3.4m). */
+export function compactNumber(value) {
+  const abs = Math.abs(value);
+  if (abs >= 1e6) return `${(value / 1e6).toFixed(abs % 1e6 ? 1 : 0)}m`;
+  if (abs >= 1e3) return `${(value / 1e3).toFixed(abs % 1e3 ? 1 : 0)}k`;
+  return nfIN.format(Math.round(value * 10) / 10);
+}

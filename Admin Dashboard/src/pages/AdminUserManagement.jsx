@@ -9,12 +9,13 @@ import { useApp } from '../context/AppContext.jsx';
 import { usePageData } from '../hooks/usePageData.js';
 import { sessionState } from '../state/sessionState.js';
 import { fmtDateTime, nfIN, timeAgo } from '../lib/format.js';
-import { adminUserStatusLabel, defaultAdminPermissions, validIPv4Range } from '../lib/labels.js';
+import { adminUserStatusLabel, validIPv4Range } from '../lib/labels.js';
 
-const CURRENT_ADMIN_ID = 'adm_1001';
+const rolePermissionsFor = (options, role) => options.rolePermissions?.[role] || [];
+const defaultRole = (options) => options.roles.find((role) => /support/i.test(role)) || options.roles[options.roles.length - 1] || '';
 
 function AdminUserDialog({ admin, options, isCreating, onClose, onSubmit }) {
-  const [permissions, setPermissions] = useState(() => new Set(admin ? admin.permissions : defaultAdminPermissions('Support Admin')));
+  const [permissions, setPermissions] = useState(() => new Set(admin ? admin.permissions : rolePermissionsFor(options, defaultRole(options))));
   const togglePermission = (key) => setPermissions((current) => {
     const next = new Set(current);
     if (next.has(key)) next.delete(key); else next.add(key);
@@ -35,14 +36,14 @@ function AdminUserDialog({ admin, options, isCreating, onClose, onSubmit }) {
           <section className="admin-settings-section"><h3>Admin profile</h3><div className="admin-form-grid">
             <label>Full name<input name="name" required maxLength={100} autoComplete="name" defaultValue={admin?.name || ''} placeholder="Enter full name" /></label>
             <label>Work email<input type="email" name="email" required maxLength={254} autoComplete="email" defaultValue={admin?.email || ''} placeholder="admin@example.com" /></label>
-            <label>Role<select name="role" id="adminRoleSelect" required defaultValue={admin?.role || 'Support Admin'} onChange={(event) => setPermissions(new Set(defaultAdminPermissions(event.target.value)))}>
+            <label>Role<select name="role" id="adminRoleSelect" required defaultValue={admin?.role || defaultRole(options)} onChange={(event) => setPermissions(new Set(rolePermissionsFor(options, event.target.value)))}>
               {options.roles.map((role) => <option key={role} value={role}>{role}</option>)}
             </select></label>
-            {isCreating && <p className="admin-invite-note">An invitation will be prepared by the backend. No password is collected or stored in this dashboard.</p>}
+            {isCreating && <p className="admin-invite-note">The person must already have a Purpose Gateway sign-in with this email. No password is collected here.</p>}
           </div></section>
-          <section className="admin-settings-section"><div className="admin-section-heading"><div><h3>Permissions</h3><p>Role assignment is not a substitute for server-side authorization.</p></div></div><div className="admin-permissions-grid">
+          <section className="admin-settings-section"><div className="admin-section-heading"><div><h3>Permissions</h3><p>Permissions are granted by the selected role (roles and role_permissions tables).</p></div></div><div className="admin-permissions-grid">
             {options.permissions.map((permission) => (
-              <label key={permission.key} className="admin-permission-option"><input type="checkbox" name="permission" value={permission.key} checked={permissions.has(permission.key)} onChange={() => togglePermission(permission.key)} /><span>{permission.label}</span></label>
+              <label key={permission.key} className="admin-permission-option"><input type="checkbox" name="permission" value={permission.key} checked={permissions.has(permission.key)} disabled onChange={() => togglePermission(permission.key)} /><span>{permission.label}</span></label>
             ))}
           </div></section>
           <section className="admin-settings-section"><div className="admin-section-heading"><div><h3>Access restrictions</h3><p>Limit sign-in to approved IPv4 addresses or CIDR ranges.</p></div></div>
@@ -51,7 +52,7 @@ function AdminUserDialog({ admin, options, isCreating, onClose, onSubmit }) {
           </section>
           <section className="admin-settings-section admin-security-section"><div className="admin-section-heading"><div><h3>Account security</h3><p>Two-factor enrollment must be enforced and verified by the identity backend.</p></div></div>
             <label className="admin-check-option"><input type="checkbox" name={isCreating ? 'twoFactorRequired' : 'twoFactorEnabled'} defaultChecked={Boolean(admin?.twoFactorEnabled || isCreating)} /><span>{isCreating ? 'Require two-factor enrollment before access' : 'Two-factor authentication enrolled'}</span></label>
-            <p className="admin-safety-note">{isCreating ? 'New accounts remain inactive until the invitee accepts the invitation and completes required enrollment.' : 'This demo changes the enrollment state only. It does not enroll a real authenticator or generate recovery codes.'}</p>
+            <p className="admin-safety-note">{isCreating ? 'The person must already have a Purpose Gateway sign-in. The account stays inactive (invitation pending) until a Super Admin activates it.' : 'This records the enrollment flag for this admin. Authenticator enrollment itself happens in the admin’s own Supabase Auth account (TOTP).'}</p>
           </section>
           <div className="admin-form-actions"><button type="button" className="merchant-btn" onClick={onClose}>Cancel</button><button type="submit" className="merchant-btn merchant-btn--primary">{isCreating ? 'Create admin & invite' : 'Save admin settings'}</button></div>
         </form>
@@ -70,7 +71,7 @@ function AdminUserDialog({ admin, options, isCreating, onClose, onSubmit }) {
 }
 
 export default function AdminUserManagement() {
-  const { toast, reportError } = useApp();
+  const { toast, reportError, adminProfile } = useApp();
   const [data, load] = usePageData(async () => {
     const filters = { ...sessionState.adminUserFilters };
     const dialogId = sessionState.adminUserDialogId;
@@ -100,12 +101,8 @@ export default function AdminUserManagement() {
     try {
       const admin = await DataService.getAdminUser(id);
       const nextStatus = admin.status === 'active' ? 'inactive' : 'active';
-      if (admin.id === CURRENT_ADMIN_ID && nextStatus === 'inactive') {
+      if (admin.id === adminProfile?.id && nextStatus === 'inactive') {
         toast('You cannot deactivate your own account');
-        return;
-      }
-      if (admin.invitationStatus === 'pending') {
-        toast('The admin must accept their invitation before activation');
         return;
       }
       if (nextStatus === 'inactive' && !window.confirm(`Deactivate ${admin.name}'s admin account? Their sessions should be revoked.`)) return;
@@ -151,7 +148,7 @@ export default function AdminUserManagement() {
     try {
       if (isCreating) {
         await DataService.createAdminUser(adminInput);
-        toast('Admin account created; invitation is pending backend delivery');
+        toast('Admin account added as invitation pending; activate it when ready');
       } else {
         await DataService.updateAdminUser(data.selectedAdmin.id, adminInput);
         toast('Admin profile and access settings saved');
@@ -174,7 +171,7 @@ export default function AdminUserManagement() {
     <>
       <header className="merchant-page-head admin-users-page-head">
         <div><p className="merchant-eyebrow">SECURITY &amp; ACCESS CONTROL</p><h1>Admin User &amp; Role Management</h1><p>Create administrator accounts, assign least-privilege access, and review authentication activity.</p></div>
-        <div className="admin-users-header-actions"><span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · changes reset on reload</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={() => openDialog('new')}><Icon name="plus" /> Add admin</button></div>
+        <div className="admin-users-header-actions"><span className="merchant-demo-note"><Icon name="alert" /> Live data · changes are saved and audited</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={() => openDialog('new')}><Icon name="plus" /> Add admin</button></div>
       </header>
       <div className="merchant-summary admin-user-summary">
         <SummaryCard icon="users" color="blue" label="Admin accounts" value={nfIN.format(allAdmins.length)} />
@@ -194,7 +191,7 @@ export default function AdminUserManagement() {
         <div className="merchant-table-wrap"><table className="merchant-table admin-user-table"><thead><tr><th>Administrator</th><th>Role</th><th>Permissions</th><th>Two-factor</th><th>Last login</th><th>Status</th><th>Actions</th></tr></thead><tbody>
           {users.length
             ? users.map((admin) => {
-              const isSelf = admin.id === CURRENT_ADMIN_ID;
+              const isSelf = admin.id === adminProfile?.id;
               const pending = admin.invitationStatus === 'pending';
               return (
                 <tr key={admin.id}>
@@ -221,9 +218,9 @@ export default function AdminUserManagement() {
             })
             : <EmptyRow colSpan={7}>No admin accounts match your filters.</EmptyRow>}
         </tbody></table></div>
-        <p className="merchant-record-note">Showing {users.length} of {allAdmins.length} demo admin accounts. Administrative changes must be audited and enforced by the backend.</p>
+        <p className="merchant-record-note">Showing {users.length} of {allAdmins.length} admin accounts. Every change is written to the audit log.</p>
       </section>
-      <p className="admin-users-safety-note">Demo controls do not create real credentials or enforce access policies. In production, require server-side role checks, verified MFA enrollment, invitation expiry, session revocation on deactivation, and immutable login/audit records.</p>
+      <p className="admin-users-safety-note">Database access is enforced by row-level security: only active admin accounts can read or change platform data. Roles come from the roles table; network restrictions are recorded as policy for this admin.</p>
       {dialogId && <AdminUserDialog admin={selectedAdmin} options={options} isCreating={dialogId === 'new'} onClose={closeDialog} onSubmit={onSave} />}
     </>
   );

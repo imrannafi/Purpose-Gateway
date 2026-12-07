@@ -19,7 +19,7 @@ function Stat({ stat, icon, tone, value, label, labelDot }) {
 }
 
 export default function UsageCard() {
-  const { ready, range, setRange } = usePortal();
+  const { ready, range, setRange, sandbox } = usePortal();
   const [summary, setSummary] = useState(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -33,9 +33,15 @@ export default function UsageCard() {
       setSummary(s);
       setRows(daily);
       setLoading(false);
+    }).catch((err) => {
+      console.error(err);
+      if (!alive) return;
+      setSummary(null);
+      setRows([]);
+      setLoading(false);
     });
     return () => { alive = false; };
-  }, [ready, range]);
+  }, [ready, range, sandbox]);
 
   return (
     <article className="card card--usage" id="analytics" aria-labelledby="usageTitle">
@@ -44,9 +50,9 @@ export default function UsageCard() {
       </CardHead>
       <div className="stats" id="usageStats">
         <Stat stat="total" icon="i-arrow-up" tone="blue" value={summary ? fmtCompact(summary.total_requests) : "—"} label="Total Requests" />
-        <Stat stat="success" icon="i-arrow-up" tone="green" value={summary ? summary.success_rate + "%" : "—"} label="Success Rate" />
-        <Stat stat="latency" icon="i-clock" tone="purple" value={summary ? fmtMs(summary.avg_response_ms) : "—"} label="Avg Response" />
-        <Stat stat="error" icon="i-arrow-down" tone="red" value={summary ? summary.error_rate + "%" : "—"} label="Error Rate" labelDot />
+        <Stat stat="success" icon="i-arrow-up" tone="green" value={summary && summary.success_rate != null ? summary.success_rate + "%" : "—"} label="Success Rate" />
+        <Stat stat="latency" icon="i-clock" tone="purple" value={summary && summary.avg_response_ms != null ? fmtMs(summary.avg_response_ms) : "—"} label="Avg Response" />
+        <Stat stat="error" icon="i-arrow-down" tone="red" value={summary && summary.error_rate != null ? summary.error_rate + "%" : "—"} label="Error Rate" labelDot />
       </div>
       <UsageChart rows={rows} loading={loading} />
     </article>

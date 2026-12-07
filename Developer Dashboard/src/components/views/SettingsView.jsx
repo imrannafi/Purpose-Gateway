@@ -1,12 +1,10 @@
 import { useState } from "react";
-import ActionButton from "../common/ActionButton";
 import Select from "../common/Select";
 import { ViewLoading, ViewSection, submitWith } from "./shared";
 import { api } from "../../api/client";
 import { usePortal } from "../../context/PortalContext";
 import { useToast } from "../../context/ToastContext";
 import { useAsyncData } from "../../hooks/useAsyncData";
-import { setHash } from "../../lib/hash";
 
 const LANGUAGES = [["curl", "cURL"], ["node", "Node.js"], ["python", "Python"], ["php", "PHP"]];
 const RANGES = [["7d", "Last 7 Days"], ["30d", "Last 30 Days"], ["90d", "Last 90 Days"]];
@@ -21,7 +19,7 @@ function SettingRow({ title, description, children }) {
 }
 
 export default function SettingsView() {
-  const { applyPreferences } = usePortal();
+  const { applyPreferences, user } = usePortal();
   const toast = useToast();
   const [saving, setSaving] = useState(false);
   const { data: p, error } = useAsyncData(() => api.getPreferences());
@@ -36,9 +34,6 @@ export default function SettingsView() {
     }).then((prefs) => { applyPreferences(prefs); toast("Preferences saved"); })
       .catch(() => toast("Couldn't save preferences", "error"));
   });
-
-  // Reloading is intentional: it restarts the app from the seed data. The promise never settles.
-  const reset = () => api.resetDemoData().then(() => { setHash(""); location.reload(); return new Promise(() => {}); });
 
   return (
     <>
@@ -56,8 +51,10 @@ export default function SettingsView() {
           <div className="v-form__foot"><button type="submit" className="btn btn--blue btn--sm" disabled={saving}>{saving ? "Saving…" : "Save preferences"}</button></div>
         </form>
       </ViewSection>
-      <ViewSection title="Demo data" description="Everything you change in this portal is stored in this browser. Resetting restores the original keys, webhooks, tickets and settings.">
-        <ActionButton icon="i-trash" label="Reset demo data" className="btn--danger" confirm="Click again to reset everything" busyLabel="Resetting…" data-action="reset-data" onClick={reset} />
+      <ViewSection title="Workspace" description="Keys, webhooks, usage and support tickets belong to your merchant account and are shared with your teammates.">
+        <div className="v-setting">
+          <div><strong>{user && user.organization ? user.organization.name : "Merchant"}</strong><span className="v-muted">Signed in as {user ? user.email : ""}{user ? " · " + user.role_label : ""}</span></div>
+        </div>
       </ViewSection>
     </>
   );

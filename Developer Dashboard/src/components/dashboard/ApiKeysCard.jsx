@@ -22,7 +22,8 @@ function KeyRow({ apiKey }) {
   const [done, setDone] = useState(false);
 
   const copy = () => {
-    copyText(apiKey.mock_token).then(() => {
+    if (!apiKey.token) { toast("Secret keys are shown once. Roll the keys on the API Keys page to get a new one", "error"); return; }
+    copyText(apiKey.token).then(() => {
       setDone(true);
       toast(apiKey.name + " copied to clipboard");
       setTimeout(() => setDone(false), 1600);
@@ -57,7 +58,9 @@ export default function ApiKeysCard() {
         subtitle="Manage your API keys and credentials"
       />
       <div className="key-list" id="keyList">
-        {keys ? keys.map((k) => <KeyRow key={k.id} apiKey={k} />) : <><Skeleton /><Skeleton /></>}
+        {!keys ? <><Skeleton /><Skeleton /></> : keys.length ? keys.map((k) => <KeyRow key={k.id} apiKey={k} />) : (
+          <p className="v-muted" style={{ padding: "8px 4px" }}>No active API keys yet. Open <HashLink href="#keys" view="keys" className="link-btn">API Keys</HashLink> to generate your test keys.</p>
+        )}
       </div>
     </article>
   );

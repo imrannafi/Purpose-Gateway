@@ -107,7 +107,7 @@ export default function AlertManagement() {
     <>
       <header className="provider-page-head alert-page-head">
         <div><p className="merchant-eyebrow">PLATFORM OPERATIONS</p><h1>Notification &amp; Alert Management</h1><p>Configure operational alert preferences and thresholds, then review recent platform notifications.</p></div>
-        <span className="merchant-demo-note"><Icon name="bell" /> {data.demo || DataService.isDemoMode() ? 'Demo workspace · preferences reset on reload' : 'Preferences are managed by your account'}</span>
+        <span className="merchant-demo-note"><Icon name="bell" /> {'Preferences are managed by your account'}</span>
       </header>
       <div className="merchant-summary alert-summary">
         <SummaryCard icon="bell" color="violet" label="Recent alerts" value={nfIN.format(allNotifications.length)} note="Across configured categories" />
@@ -145,7 +145,7 @@ export default function AlertManagement() {
             ))
             : <EmptyRow colSpan={6}>No notifications match these filters.</EmptyRow>}
         </tbody></table></div>
-        <p className="alert-safety-note">This list contains sample notifications in demo mode. Production alert generation, delivery, escalation, and retention must be handled by authenticated backend services.</p>
+        <p className="alert-safety-note">Notifications are generated from live risk alerts, merchant applications, failure rates, provider health, settlements, reconciliation and refunds, filtered by your preferences.</p>
       </section>
     </>
   );

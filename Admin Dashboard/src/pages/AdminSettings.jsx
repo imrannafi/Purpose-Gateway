@@ -59,7 +59,7 @@ function AdminSettingsView({ data, profile, onSaved }) {
               {ranges.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
             </select><small>Applied when opening the dashboard.</small></label>
           </div>
-          <div className="admin-settings-save-bar"><p>Preferences are saved in this browser in demo mode.</p><button type="submit" className="merchant-btn merchant-btn--primary">Save settings</button></div>
+          <div className="admin-settings-save-bar"><p>Time zone and default range are saved to your account; date format is saved in this browser.</p><button type="submit" className="merchant-btn merchant-btn--primary">Save settings</button></div>
         </section>
       </form>
       <section className="card admin-settings-card">

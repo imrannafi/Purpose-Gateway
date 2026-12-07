@@ -1,387 +1,717 @@
 /**
- * api — the single data-access layer for the UI.
+ * api: the single data-access layer for the developer portal, backed by the
+ * shared Purpose Gateway Supabase database.
  *
- * Every function returns a Promise. While USE_MOCK is true they run against a
- * local store seeded from src/data/mockData.js and saved to localStorage, so
- * every change (keys, webhooks, tickets, preferences…) survives a reload.
- * When the backend is ready, set USE_MOCK = false: each function already names
- * its REST endpoint (see also database/README.md, "UI → data mapping").
+ *  - Reads go straight to Supabase with the signed-in member's session. Row-level
+ *    security limits every query to the merchant(s) the user belongs to.
+ *  - Anything that needs a server-side secret (issuing API keys, webhook signing
+ *    secrets, registering endpoints, sandbox payments, test webhooks) goes through
+ *    the deployed `dashboard` Edge Function.
+ *  - Documentation rows that still describe the pre-launch draft API are
+ *    corrected with the reference in src/lib/apiReference.js.
+ *
+ * Every function returns a Promise and keeps the DTO shapes the UI already uses.
  */
-import { mockData as M } from "../data/mockData";
+import { supabase, SUPABASE_URL } from "../services/supabase";
+import {
+  CODE_SAMPLES, DOC_BODIES, ENDPOINTS, TUTORIAL_CHAPTERS, WEBHOOK_EVENTS, endpointMarkdown, isOutdated
+} from "../lib/apiReference";
 
-var USE_MOCK = true;                       // flip to false once the backend exists
-var API_BASE = "/api";                     // e.g. https://api.purposegateway.com
-var STORE_KEY = "pg_portal_state_v1";
+const KEY_ROLES = ["owner", "admin", "developer"];
+const ROLE_LABEL = { owner: "Owner", admin: "Admin", finance: "Finance", developer: "Developer", support: "Support", viewer: "Viewer" };
+const READ_KEY = "pg.developer.notifications.read";
 
-// Parts of the store the user can change; these are persisted.
-var PERSISTED = ["current_user", "session", "user_preferences", "api_keys", "onboarding", "notifications", "webhooks", "support_tickets"];
+const fail = (message, code) => Promise.reject(Object.assign(new Error(message), code ? { code } : {}));
+const must = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
+const readLocal = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+const writeLocal = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ } };
 
-(function loadStore() {
-  var saved = null;
-  try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); } catch (e) { /* storage unavailable or corrupt */ }
-  if (!saved) return;
-  PERSISTED.forEach(function (k) { if (saved[k] !== undefined) M[k] = saved[k]; });
-  M.user_preferences = Object.assign({ sandbox_mode: true, default_code_language: "curl", default_usage_range: "30d" }, M.user_preferences);
-})();
+/* ------------------------------------------------------------------ session */
 
-function save() {
-  try {
-    var out = {};
-    PERSISTED.forEach(function (k) { out[k] = M[k]; });
-    localStorage.setItem(STORE_KEY, JSON.stringify(out));
-  } catch (e) { /* private mode / quota: keep working in memory */ }
+let ctxPromise = null;
+let sandboxEnv = true;          // mirrors user_preferences.sandbox_mode for env-scoped reads
+const freshSecrets = {};        // environment → { id, token }: secret keys are shown once, kept in memory only
+
+export function resetContext() { ctxPromise = null; }
+
+/** Signed-in member: { user, profile, member: { role, merchant }, prefs }. */
+export function memberContext() {
+  if (!ctxPromise) {
+    ctxPromise = (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw Object.assign(new Error("Please sign in."), { code: "signed_out" });
+      const uid = session.user.id;
+      const [profileRes, membersRes, prefsRes] = await Promise.all([
+        supabase.from("profiles").select("id, full_name, email, avatar_url, job_title").eq("id", uid).maybeSingle(),
+        supabase.from("merchant_members")
+          .select("role, display_title, merchant_id, created_at, merchants(id, business_name, merchant_code, status, mode, live_mode_enabled)")
+          .eq("profile_id", uid).eq("status", "active").order("created_at"),
+        supabase.from("user_preferences").select("*").eq("profile_id", uid).maybeSingle(),
+      ]);
+      if (membersRes.error) throw new Error(membersRes.error.message);
+      const members = (membersRes.data || []).filter((m) => m.merchants);
+      const prefs = prefsRes.data || null;
+      // The merchant chosen in another dashboard wins; otherwise prefer a role that can manage keys.
+      const member = members.find((m) => prefs && m.merchant_id === prefs.active_merchant_id)
+        || members.find((m) => KEY_ROLES.includes(m.role))
+        || members[0];
+      if (!member) throw Object.assign(new Error("This account isn't a member of any merchant yet."), { code: "no_merchant", email: session.user.email });
+      if (prefs) sandboxEnv = prefs.sandbox_mode !== false;
+      return {
+        user: session.user,
+        profile: profileRes.data || { id: uid, full_name: "", email: session.user.email, avatar_url: null, job_title: null },
+        member: { role: member.role, title: member.display_title, merchant: member.merchants },
+        canManage: KEY_ROLES.includes(member.role),
+        prefs,
+      };
+    })();
+    ctxPromise.catch(() => { ctxPromise = null; });
+  }
+  return ctxPromise;
 }
 
-function delay(value, ms) {
-  return new Promise(function (resolve) {
-    setTimeout(function () { resolve(value === undefined ? null : JSON.parse(JSON.stringify(value))); }, ms || 220);
+const env = () => (sandboxEnv ? "test" : "live");
+
+/** Calls the deployed `dashboard` Edge Function for the active merchant. */
+async function dashboardFn(path, body, method = "POST") {
+  const ctx = await memberContext();
+  const { data: { session } } = await supabase.auth.getSession();
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/dashboard/merchants/${ctx.member.merchant.id}${path}`, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.access_token ?? ""}` },
+    body: method === "GET" ? undefined : JSON.stringify(body || {}),
   });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const code = data?.error?.code;
+    let message = data?.error?.message || `The request failed (${res.status}). Please try again.`;
+    if (code === "live_mode_disabled" || code === "merchant_inactive") message += " Switch on Sandbox Mode to work with test credentials.";
+    if (res.status === 403 && code === "forbidden") message = "Your role can't do this. Ask an owner, admin or developer on your team.";
+    throw Object.assign(new Error(message), { code, status: res.status });
+  }
+  return data;
 }
 
-function fail(message) { return Promise.reject(new Error(message)); }
-
-function randomId(len) {
-  var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  var bytes = new Uint8Array(len), out = "";
-  (window.crypto || window.msCrypto).getRandomValues(bytes);
-  for (var i = 0; i < len; i++) out += chars[bytes[i] % chars.length];
-  return out;
+function requireManager(ctx) {
+  if (!ctx.canManage) throw new Error("Only owners, admins and developers can manage API credentials.");
 }
 
-function nowIso() { return new Date().toISOString(); }
-function find(list, id) { return list.filter(function (x) { return x.id === id; })[0]; }
+/* ------------------------------------------------------------------ helpers */
 
-function http(method, path, body) {
-  return fetch(API_BASE + path, {
-    method: method,
-    credentials: "include",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: body ? JSON.stringify(body) : undefined
-  }).then(function (res) {
-    if (!res.ok) throw new Error(method + " " + path + " → " + res.status);
-    return res.status === 204 ? null : res.json();
-  });
+function userDTO(ctx) {
+  const p = ctx.profile;
+  return {
+    id: p.id,
+    full_name: p.full_name || (p.email || "").split("@")[0],
+    email: p.email,
+    role: ctx.member.role,
+    role_label: p.job_title || ROLE_LABEL[ctx.member.role] || ctx.member.role,
+    avatar_url: p.avatar_url,
+    organization: { id: ctx.member.merchant.id, name: ctx.member.merchant.business_name },
+  };
+}
+
+function prefsDTO(row) {
+  return {
+    sandbox_mode: row ? row.sandbox_mode !== false : true,
+    default_code_language: (row && row.default_code_language) || "curl",
+    default_usage_range: (row && row.default_usage_range) || "30d",
+  };
+}
+
+const RANGE_DAYS = { "7d": 7, "30d": 30, "90d": 90 };
+const isoDay = (d) => d.toISOString().slice(0, 10);
+
+async function usageRows(range) {
+  const ctx = await memberContext();
+  const days = RANGE_DAYS[range] || 30;
+  const start = new Date(); start.setUTCDate(start.getUTCDate() - (days - 1));
+  const data = must(await supabase.from("api_usage_daily")
+    .select("usage_date, total_requests, successful_requests, client_errors, server_errors, total_latency_ms")
+    .eq("merchant_id", ctx.member.merchant.id).eq("environment", env()).gte("usage_date", isoDay(start)).order("usage_date"));
+  return { rows: data || [], days, start };
+}
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+/* Minimal markdown → the block list DocsView renders ({h}|{p}|{ul}|{code}|{table}). */
+function markdownToBlocks(md) {
+  const blocks = [];
+  const lines = String(md || "").replace(/\r/g, "").split("\n");
+  const clean = (s) => s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim();
+  let para = [];
+  const flush = () => { if (para.length) { blocks.push({ p: clean(para.join(" ")) }); para = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^```/.test(line)) {
+      flush();
+      const code = [];
+      for (i++; i < lines.length && !/^```/.test(lines[i]); i++) code.push(lines[i]);
+      blocks.push({ code: code.join("\n") });
+    } else if (/^#{1,6}\s/.test(line)) {
+      flush(); blocks.push({ h: clean(line.replace(/^#+\s*/, "")) });
+    } else if (/^\s*\|/.test(line)) {
+      flush();
+      const rows = [];
+      for (; i < lines.length && /^\s*\|/.test(lines[i]); i++) {
+        if (/^\s*\|[\s|:-]+\|\s*$/.test(lines[i])) continue;   // separator row
+        rows.push(lines[i].trim().replace(/^\||\|$/g, "").split("|").map((c) => clean(c)));
+      }
+      i--;
+      if (rows.length) blocks.push({ table: { head: rows[0], rows: rows.slice(1) } });
+    } else if (/^\s*[-*]\s+/.test(line)) {
+      flush();
+      const items = [];
+      for (; i < lines.length && /^\s*[-*]\s+/.test(lines[i]); i++) items.push(clean(lines[i].replace(/^\s*[-*]\s+/, "")));
+      i--;
+      blocks.push({ ul: items });
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      para.push(line.trim());
+    }
+  }
+  flush();
+  return blocks;
+}
+
+const endpointSlug = (operationId) => operationId.replace(/\./g, "-");
+
+let docsCache = null;
+/** Loads categories, articles and endpoints once; corrects outdated draft-API content. */
+function loadDocs() {
+  if (!docsCache) {
+    docsCache = (async () => {
+      const [cats, arts, eps] = await Promise.all([
+        supabase.from("doc_categories").select("id, slug, name, position").order("position"),
+        supabase.from("doc_articles").select("id, category_id, slug, title, summary, body_markdown, kind")
+          .eq("is_published", true).order("id"),
+        supabase.from("api_endpoints").select("id, operation_id, method, path, summary, description, category_id, is_deprecated").order("id"),
+      ]);
+      const categories = must(cats) || [];
+      const catName = (id) => (categories.find((c) => c.id === id) || {}).name || "Reference";
+      const paymentsCat = categories.find((c) => c.slug === "payments");
+      const docs = [];
+      (must(arts) || []).forEach((a) => {
+        const body = !a.body_markdown || isOutdated(a.body_markdown) ? (DOC_BODIES[a.slug] || a.body_markdown || a.summary || "") : a.body_markdown;
+        docs.push({ slug: a.slug, category: catName(a.category_id), kind: a.kind, title: a.title, summary: a.summary || "", markdown: body });
+      });
+      const seen = new Set();
+      (must(eps) || []).filter((e) => !e.is_deprecated).forEach((e) => {
+        seen.add(e.operation_id);
+        const ref = ENDPOINTS[e.operation_id];
+        const outdated = ref && (ref.path !== e.path || isOutdated(e.description));
+        docs.push({
+          slug: endpointSlug(e.operation_id), category: catName(e.category_id), kind: "endpoint",
+          method: outdated ? ref.method : e.method, path: outdated ? ref.path : e.path,
+          title: outdated ? ref.summary : e.summary, summary: outdated ? ref.summary : e.summary,
+          markdown: ref ? endpointMarkdown(e.operation_id) : (e.description || ""),
+        });
+      });
+      // Endpoints the API serves that the catalogue doesn't list yet.
+      Object.keys(ENDPOINTS).filter((op) => !seen.has(op)).forEach((op) => {
+        const ref = ENDPOINTS[op];
+        docs.push({
+          slug: endpointSlug(op), category: paymentsCat ? paymentsCat.name : "Payments", kind: "endpoint",
+          method: ref.method, path: ref.path, title: ref.summary, summary: ref.summary, markdown: endpointMarkdown(op),
+        });
+      });
+      const order = categories.map((c) => c.name);
+      docs.sort((a, b) => (order.indexOf(a.category) + 1 || 99) - (order.indexOf(b.category) + 1 || 99));
+      const used = new Set(docs.map((d) => d.category));
+      return { categories: order.concat(used.has("Reference") ? ["Reference"] : []), docs };
+    })();
+    docsCache.catch(() => { docsCache = null; });
+  }
+  return docsCache;
 }
 
 function docSummary(d) {
   return { slug: d.slug, category: d.category, kind: d.kind, method: d.method, path: d.path, title: d.title, summary: d.summary };
 }
 
-function markStep(stepKey) {
-  M.onboarding.forEach(function (s) { if (s.step_key === stepKey) s.completed = true; });
+/* Webhook deliveries use the database's statuses; the UI shows delivered/failed. */
+function deliveryDTO(d) {
+  return {
+    id: d.id, event_type: d.event_type,
+    status: d.status === "succeeded" ? "delivered" : d.status === "pending" || d.status === "retrying" ? "pending" : "failed",
+    response_status: d.response_status, duration_ms: d.duration_ms, created_at: d.created_at,
+  };
 }
+
+async function webhookSecretStatus(environment) {
+  try {
+    return await dashboardFn(`/webhook-secret?environment=${environment}`, null, "GET");
+  } catch (e) {
+    return { exists: false, error: e.message };
+  }
+}
+
+async function onboardingList(ctx) {
+  const [steps, progress] = await Promise.all([
+    supabase.from("onboarding_steps").select("id, step_key, position, title, description").eq("is_active", true).order("position"),
+    supabase.from("user_onboarding_progress").select("step_id, completed_at").eq("profile_id", ctx.profile.id),
+  ]);
+  const done = new Set((must(progress) || []).map((p) => p.step_id));
+  return (must(steps) || []).map((s) => ({
+    id: s.id, step_key: s.step_key, position: s.position, title: s.title, description: s.description, completed: done.has(s.id),
+  }));
+}
+
+function linkFor(url, category) {
+  const s = String(url || "") + " " + String(category || "");
+  if (/webhook/i.test(s)) return "webhooks";
+  if (/key|security/i.test(s)) return "keys";
+  if (/support|ticket/i.test(s)) return "support";
+  if (/doc/i.test(s)) return "docs";
+  return null;
+}
+
+/* ------------------------------------------------------------------ api */
 
 export const api = {
   /* ---------- session & user ---------- */
 
-  /** GET /session */
-  getSession: function () {
-    return USE_MOCK ? delay(M.session, 40) : http("GET", "/session");
+  /** Signs out of Supabase Auth on this device; the auth gate shows the sign-in form. */
+  signOut: async function () {
+    const { error } = await supabase.auth.signOut();
+    if (error) throw new Error(error.message);
+    resetContext();
+    return { signed_in: false };
   },
 
-  /** POST /session — re-opens the dashboard session */
-  signIn: function () {
-    if (!USE_MOCK) return http("POST", "/session");
-    M.session = { signed_in: true };
-    save();
-    return delay(M.session, 300);
+  /** profiles + merchant_members + merchants */
+  getCurrentUser: async function () {
+    return userDTO(await memberContext());
   },
 
-  /** DELETE /session — user_sessions.revoked_at */
-  signOut: function () {
-    if (!USE_MOCK) return http("DELETE", "/session");
-    M.session = { signed_in: false };
-    save();
-    return delay(M.session, 300);
+  /** profiles.full_name, profiles.job_title; email changes go through Supabase Auth (confirmation email). */
+  updateCurrentUser: async function (patch) {
+    const ctx = await memberContext();
+    const fullName = (patch.full_name || "").trim();
+    const email = (patch.email || "").trim().toLowerCase();
+    if (!fullName) return fail("Name is required");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Enter a valid email address");
+    const row = must(await supabase.from("profiles")
+      .update({ full_name: fullName, job_title: (patch.role_label || "").trim() || null })
+      .eq("id", ctx.profile.id).select("id, full_name, email, avatar_url, job_title").single());
+    ctx.profile = row;
+    if (email !== String(ctx.profile.email || "").toLowerCase()) {
+      const { error } = await supabase.auth.updateUser({ email });
+      if (error) throw new Error(error.message);
+      throw new Error("Name saved. Check " + email + " to confirm the new email address.");
+    }
+    return userDTO(ctx);
   },
 
-  /** GET /me — users, organization_members, organizations */
-  getCurrentUser: function () {
-    return USE_MOCK ? delay(M.current_user, 120) : http("GET", "/me");
+  /** user_preferences */
+  getPreferences: async function () {
+    const ctx = await memberContext();
+    const row = must(await supabase.from("user_preferences").select("*").eq("profile_id", ctx.profile.id).maybeSingle());
+    const p = prefsDTO(row);
+    sandboxEnv = p.sandbox_mode;
+    return p;
   },
 
-  /** PATCH /me — users.full_name, users.email, users.job_title */
-  updateCurrentUser: function (patch) {
-    if (!USE_MOCK) return http("PATCH", "/me", patch);
-    if (!patch.full_name || !patch.full_name.trim()) return fail("Name is required");
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(patch.email || "")) return fail("Enter a valid email address");
-    M.current_user.full_name = patch.full_name.trim();
-    M.current_user.email = patch.email.trim();
-    M.current_user.role_label = (patch.role_label || "").trim() || M.current_user.role_label;
-    save();
-    return delay(M.current_user, 250);
-  },
-
-  /** GET /me/preferences — user_preferences */
-  getPreferences: function () {
-    return USE_MOCK ? delay(M.user_preferences, 80) : http("GET", "/me/preferences");
-  },
-
-  /** PATCH /me/preferences — user_preferences */
-  updatePreferences: function (patch) {
-    if (!USE_MOCK) return http("PATCH", "/me/preferences", patch);
-    Object.assign(M.user_preferences, patch);
-    save();
-    return delay(M.user_preferences, 80);
-  },
-
-  /** Local only: wipe every saved change and go back to the seed data. */
-  resetDemoData: function () {
-    try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ }
-    return delay(null, 150);
+  /** user_preferences (upsert) */
+  updatePreferences: async function (patch) {
+    const ctx = await memberContext();
+    const allowed = {};
+    ["sandbox_mode", "default_code_language", "default_usage_range"].forEach((k) => { if (patch[k] !== undefined) allowed[k] = patch[k]; });
+    if (allowed.sandbox_mode !== undefined) sandboxEnv = !!allowed.sandbox_mode;
+    const row = must(await supabase.from("user_preferences")
+      .upsert({ profile_id: ctx.profile.id, ...allowed, updated_at: new Date().toISOString() }, { onConflict: "profile_id" })
+      .select("*").single());
+    ctx.prefs = row;
+    return prefsDTO(row);
   },
 
   /* ---------- API keys ---------- */
 
-  /** GET /api-keys — api_keys (never returns secret material; only prefix + last_four) */
-  getApiKeys: function () {
-    return USE_MOCK ? delay(M.api_keys) : http("GET", "/api-keys");
+  /**
+   * api_keys (active). Publishable keys are stored in full; secret keys only as a
+   * hash, so `token` holds a secret key only right after it was generated here.
+   */
+  getApiKeys: async function () {
+    const ctx = await memberContext();
+    if (!ctx.canManage) return [];
+    const data = must(await supabase.from("api_keys")
+      .select("id, name, environment, key_type, key_prefix, last_four, status, last_used_at, created_at, publishable_key")
+      .eq("merchant_id", ctx.member.merchant.id).eq("status", "active")
+      .order("environment", { ascending: false }).order("key_type", { ascending: false }));
+    return (data || []).map((k) => {
+      const fresh = freshSecrets[k.environment];
+      const token = k.key_type === "publishable" ? k.publishable_key : fresh && fresh.id === k.id ? fresh.token : null;
+      return {
+        id: k.id, name: k.name, environment: k.environment, key_type: k.key_type, status: k.status,
+        key_prefix: k.key_prefix, last_four: k.last_four, token,
+        last_used_at: k.last_used_at, created_at: k.created_at,
+      };
+    });
   },
 
-  /** POST /api-keys/{id}/roll — revokes the old key and issues a new one (full token returned once) */
-  rollApiKey: function (id) {
-    if (!USE_MOCK) return http("POST", "/api-keys/" + encodeURIComponent(id) + "/roll");
-    var k = find(M.api_keys, id);
+  /** POST dashboard/keys: issues a new key pair for the environment and revokes the old one. */
+  createApiKeys: async function (environment) {
+    const ctx = await memberContext();
+    requireManager(ctx);
+    const res = await dashboardFn("/keys", { environment });
+    const secret = (res.key_ids || []).find((k) => k.key_type === "secret");
+    if (secret && res.secret_key) freshSecrets[environment] = { id: secret.id, token: res.secret_key };
+    return api.getApiKeys();
+  },
+
+  /** Rolling one key re-issues the whole pair for its environment (secret shown once). */
+  rollApiKey: async function (id) {
+    const keys = await api.getApiKeys();
+    const k = keys.find((x) => x.id === id);
     if (!k) return fail("Key not found");
-    var token = k.key_prefix + randomId(24);
-    k.mock_token = token;
-    k.last_four = token.slice(-4);
-    k.created_at = nowIso();
-    k.last_used_at = null;
-    markStep("get_keys");
-    save();
-    return delay(k, 500);
+    return api.createApiKeys(k.environment);
   },
 
   /* ---------- usage ---------- */
 
-  /** GET /usage/summary?range=30d — view v_api_usage_summary (over api_usage_daily) */
-  getUsageSummary: function (range) {
-    return USE_MOCK ? delay(M.usage_summary[range]) : http("GET", "/usage/summary?range=" + encodeURIComponent(range));
+  /** api_usage_daily totals for the range (current environment) */
+  getUsageSummary: async function (range) {
+    const { rows } = await usageRows(range);
+    const sum = (f) => rows.reduce((n, r) => n + Number(r[f] || 0), 0);
+    const total = sum("total_requests");
+    if (!total) return { total_requests: 0, success_rate: null, avg_response_ms: null, error_rate: null };
+    return {
+      total_requests: total,
+      success_rate: round2((sum("successful_requests") / total) * 100),
+      avg_response_ms: Math.round(sum("total_latency_ms") / total),
+      error_rate: round2(((sum("client_errors") + sum("server_errors")) / total) * 100),
+    };
   },
 
-  /** GET /usage/daily?range=30d — api_usage_daily */
-  getUsageDaily: function (range) {
-    return USE_MOCK ? delay(M.usage_daily[range]) : http("GET", "/usage/daily?range=" + encodeURIComponent(range));
+  /** api_usage_daily, one row per day (missing days are zero) */
+  getUsageDaily: async function (range) {
+    const { rows, days, start } = await usageRows(range);
+    const byDay = new Map(rows.map((r) => [r.usage_date, Number(r.total_requests || 0)]));
+    const out = [];
+    for (let i = 0; i < days; i++) {
+      const d = new Date(start); d.setUTCDate(start.getUTCDate() + i);
+      const key = isoDay(d);
+      out.push({ usage_date: key, total_requests: byDay.get(key) || 0 });
+    }
+    return out;
   },
 
-  /** GET /status — services, service_status_checks, service_uptime_daily */
-  getServiceStatus: function () {
-    return USE_MOCK
-      ? delay({ services: M.services, uptime_30d: M.uptime_30d }, 160)
-      : http("GET", "/status");
+  /** system_services (public) + service_uptime_daily */
+  getServiceStatus: async function () {
+    const since = new Date(); since.setUTCDate(since.getUTCDate() - 30);
+    const [services, uptime] = await Promise.all([
+      supabase.from("system_services").select("id, code, name, status").eq("is_public", true).order("display_order"),
+      supabase.from("service_uptime_daily").select("uptime_percent").gte("day", isoDay(since)),
+    ]);
+    const up = must(uptime) || [];
+    return {
+      services: (must(services) || []).map((s) => ({ id: s.id, name: s.name, slug: s.code, current_status: s.status })),
+      uptime_30d: up.length ? round2(up.reduce((n, r) => n + Number(r.uptime_percent), 0) / up.length) : null,
+    };
   },
 
   /* ---------- onboarding & notifications ---------- */
 
-  /** GET /onboarding — onboarding_steps LEFT JOIN user_onboarding_progress */
-  getOnboarding: function () {
-    return USE_MOCK ? delay(M.onboarding) : http("GET", "/onboarding");
+  /** onboarding_steps + user_onboarding_progress */
+  getOnboarding: async function () {
+    return onboardingList(await memberContext());
   },
 
-  /** POST /onboarding/{step_key}/complete — user_onboarding_progress */
-  completeOnboardingStep: function (stepKey) {
-    if (!USE_MOCK) return http("POST", "/onboarding/" + encodeURIComponent(stepKey) + "/complete");
-    markStep(stepKey);
-    save();
-    return delay(M.onboarding, 60);
+  /** user_onboarding_progress (insert) */
+  completeOnboardingStep: async function (stepKey) {
+    const ctx = await memberContext();
+    const list = await onboardingList(ctx);
+    const step = list.find((s) => s.step_key === stepKey);
+    if (step && !step.completed) {
+      const { error } = await supabase.from("user_onboarding_progress")
+        .upsert({ profile_id: ctx.profile.id, step_id: step.id }, { onConflict: "profile_id,step_id", ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
+      step.completed = true;
+    }
+    return list;
   },
 
-  /** GET /notifications — notifications */
-  getNotifications: function () {
-    return USE_MOCK ? delay(M.notifications) : http("GET", "/notifications");
+  /** notifications for this user/merchant, plus live alerts about keys and failing webhooks */
+  getNotifications: async function () {
+    const ctx = await memberContext();
+    const merchantId = ctx.member.merchant.id;
+    const readIds = new Set(readLocal(READ_KEY, []));
+    const [notes, endpoints, keys] = await Promise.all([
+      supabase.from("notifications").select("id, level, category, title, body, link_url, read_at, created_at, audience, merchant_id, recipient_profile_id")
+        .or(`recipient_profile_id.eq.${ctx.profile.id},merchant_id.eq.${merchantId}`)
+        .order("created_at", { ascending: false }).limit(30),
+      ctx.canManage
+        ? supabase.from("webhook_endpoints").select("id, url, environment, consecutive_failures, status, updated_at")
+          .eq("merchant_id", merchantId).eq("status", "enabled").gt("consecutive_failures", 0)
+        : Promise.resolve({ data: [] }),
+      ctx.canManage
+        ? supabase.from("api_keys").select("id", { count: "exact", head: true }).eq("merchant_id", merchantId).eq("status", "active")
+        : Promise.resolve({ count: null }),
+    ]);
+    const list = (must(notes) || []).map((n) => ({
+      id: n.id, type: n.level === "error" ? "warning" : n.level, title: n.title, body: n.body || "",
+      link: linkFor(n.link_url, n.category), is_read: !!n.read_at, created_at: n.created_at,
+    }));
+    (endpoints.data || []).forEach((w) => {
+      const id = `webhook-failing:${w.id}:${w.consecutive_failures}`;
+      list.push({ id, type: "warning", title: "Webhook delivery failing", body: `${w.url} (${w.environment}) has failed ${w.consecutive_failures} time(s) in a row.`, link: "webhooks", is_read: readIds.has(id), created_at: w.updated_at });
+    });
+    if (ctx.canManage && keys.count === 0) {
+      const id = "no-api-keys";
+      list.push({ id, type: "info", title: "Generate your API keys", body: "You don't have any active API keys yet. Create test keys to start integrating.", link: "keys", is_read: readIds.has(id), created_at: new Date().toISOString() });
+    }
+    return list.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   },
 
-  /** POST /notifications/{id}/read — notifications.read_at */
-  markNotificationRead: function (id) {
-    if (!USE_MOCK) return http("POST", "/notifications/" + encodeURIComponent(id) + "/read");
-    var n = find(M.notifications, id);
-    if (n) n.is_read = true;
-    save();
-    return delay(M.notifications, 40);
+  /** notifications.read_at (derived alerts are remembered on this device) */
+  markNotificationRead: async function (id) {
+    if (/^[0-9a-f-]{36}$/i.test(id)) {
+      const { error } = await supabase.from("notifications").update({ read_at: new Date().toISOString() }).eq("id", id);
+      if (error) throw new Error(error.message);
+    } else {
+      writeLocal(READ_KEY, Array.from(new Set(readLocal(READ_KEY, []).concat(id))).slice(-200));
+    }
+    return api.getNotifications();
   },
 
-  /** POST /notifications/read-all — notifications.read_at */
-  markAllNotificationsRead: function () {
-    if (!USE_MOCK) return http("POST", "/notifications/read-all");
-    M.notifications.forEach(function (n) { n.is_read = true; });
-    save();
-    return delay(M.notifications, 60);
+  /** notifications.read_at for every unread item */
+  markAllNotificationsRead: async function () {
+    const list = await api.getNotifications();
+    const unread = list.filter((n) => !n.is_read);
+    const dbIds = unread.filter((n) => /^[0-9a-f-]{36}$/i.test(n.id)).map((n) => n.id);
+    if (dbIds.length) {
+      const { error } = await supabase.from("notifications").update({ read_at: new Date().toISOString() }).in("id", dbIds);
+      if (error) throw new Error(error.message);
+    }
+    const local = unread.filter((n) => !dbIds.includes(n.id)).map((n) => n.id);
+    if (local.length) writeLocal(READ_KEY, Array.from(new Set(readLocal(READ_KEY, []).concat(local))).slice(-200));
+    return api.getNotifications();
   },
 
   /* ---------- docs & search ---------- */
 
-  /** GET /search?q= — doc_articles + api_endpoints (full-text search) */
-  search: function (q) {
-    if (!USE_MOCK) return http("GET", "/search?q=" + encodeURIComponent(q));
-    var needle = q.trim().toLowerCase();
-    var out = !needle ? [] : M.docs.filter(function (d) {
-      return (d.title + " " + (d.path || "") + " " + d.summary + " " + (d.method || "")).toLowerCase().indexOf(needle) !== -1;
-    }).map(function (d) {
-      return { kind: d.kind, method: d.method, title: d.title, path: d.path || d.summary, slug: d.slug };
+  /** doc_articles + api_endpoints, matched on title, path and summary */
+  search: async function (q) {
+    const needle = (q || "").trim().toLowerCase();
+    if (!needle) return [];
+    const { docs } = await loadDocs();
+    return docs.filter((d) => (d.title + " " + (d.path || "") + " " + d.summary + " " + (d.method || "") + " " + d.markdown).toLowerCase().includes(needle))
+      .slice(0, 8)
+      .map((d) => ({ kind: d.kind, method: d.method, title: d.title, path: d.path || d.summary, slug: d.slug }));
+  },
+
+  /** doc_categories + doc_articles + api_endpoints (titles only) */
+  listDocs: async function () {
+    const { categories, docs } = await loadDocs();
+    return { categories, articles: docs.map(docSummary) };
+  },
+
+  /** One article or endpoint page */
+  getDoc: async function (slug) {
+    const { docs } = await loadDocs();
+    const d = docs.find((x) => x.slug === slug);
+    if (!d) return fail("Article not found");
+    return { ...docSummary(d), blocks: markdownToBlocks(d.markdown) };
+  },
+
+  /** code_samples for payments.create (draft-API samples are replaced with the real request) */
+  getCodeSamples: async function () {
+    const ep = must(await supabase.from("api_endpoints").select("id").eq("operation_id", "payments.create").maybeSingle());
+    const rows = ep ? must(await supabase.from("code_samples").select("language, code").eq("endpoint_id", ep.id)) || [] : [];
+    const out = { ...CODE_SAMPLES };
+    rows.forEach((r) => { if (r.code && !isOutdated(r.code)) out[r.language] = r.code; });
+    return out;
+  },
+
+  /** sdk_libraries */
+  getSdkLibraries: async function () {
+    const data = must(await supabase.from("sdk_libraries")
+      .select("language, display_name, package_name, latest_version, install_command, repository_url, docs_url, is_official")
+      .order("id"));
+    return data || [];
+  },
+
+  /** tutorials (featured) + the step-by-step walkthrough for the deployed API */
+  getTutorial: async function () {
+    const t = must(await supabase.from("tutorials").select("title, description, video_url")
+      .eq("is_published", true).order("is_featured", { ascending: false }).order("position").limit(1).maybeSingle());
+    const video = t && t.video_url && !/example\.(com|org|net)/i.test(t.video_url) ? t.video_url : null;
+    return {
+      title: (t && t.title) || "Accept your first payment",
+      description: (t && t.description) || "Create keys, send a sandbox payment and handle the webhook.",
+      video_url: video,
+      chapters: TUTORIAL_CHAPTERS,
+    };
+  },
+
+  /** POST dashboard/payments: creates a real test-mode payment (logged like any API payment). */
+  runSandboxRequest: async function () {
+    const origin = window.location.origin;
+    const base = /^https:\/\//.test(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) ? origin : SUPABASE_URL;
+    const started = performance.now();
+    const res = await dashboardFn("/payments", {
+      environment: "test",
+      amount: 10,
+      order_id: "sandbox_" + Date.now().toString(36),
+      description: "Developer portal sandbox request",
+      success_url: base + "/?sandbox=success",
+      cancel_url: base + "/?sandbox=cancel",
     });
-    return delay(out.slice(0, 8), 40);
-  },
-
-  /** GET /docs — doc_categories + doc_articles + api_endpoints (titles only) */
-  listDocs: function () {
-    if (!USE_MOCK) return http("GET", "/docs");
-    return delay({ categories: M.doc_categories, articles: M.docs.map(docSummary) }, 80);
-  },
-
-  /** GET /docs/{slug} — doc_articles.body_markdown or api_endpoints */
-  getDoc: function (slug) {
-    if (!USE_MOCK) return http("GET", "/docs/" + encodeURIComponent(slug));
-    var d = M.docs.filter(function (x) { return x.slug === slug; })[0];
-    return d ? delay(d, 80) : fail("Article not found");
-  },
-
-  /** GET /code-samples?endpoint=payments.create — code_samples */
-  getCodeSamples: function () {
-    return USE_MOCK ? delay(M.code_samples, 60) : http("GET", "/code-samples?endpoint=payments.create");
-  },
-
-  /** GET /sdks — sdk_libraries */
-  getSdkLibraries: function () {
-    return USE_MOCK ? delay(M.sdk_libraries, 80) : http("GET", "/sdks");
-  },
-
-  /** GET /tutorials/featured — tutorials */
-  getTutorial: function () {
-    return USE_MOCK ? delay(M.tutorial, 60) : http("GET", "/tutorials/featured");
-  },
-
-  /** POST /sandbox/requests — runs the sample against the sandbox; logged in api_request_logs */
-  runSandboxRequest: function (payload) {
-    if (!USE_MOCK) return http("POST", "/sandbox/requests", payload);
-    var test = M.api_keys.filter(function (k) { return k.environment === "test"; })[0];
-    if (test) { test.last_used_at = nowIso(); save(); }
-    return delay({
-      status: 200,
-      latency_ms: 140 + Math.floor(Math.random() * 90),
-      body: { id: "pay_test_" + randomId(10), status: "pending", amount: 1000, currency: "BDT", method: "bkash" }
-    }, 900);
+    return {
+      status: res.idempotent_replay ? 200 : 201,
+      latency_ms: Math.round(performance.now() - started),
+      body: { id: res.payment_id, status: res.status, checkout_url: res.checkout_url },
+    };
   },
 
   /* ---------- webhooks ---------- */
 
-  /** GET /webhook-endpoints — webhook_endpoints + latest webhook_deliveries */
-  getWebhooks: function () {
-    if (!USE_MOCK) return http("GET", "/webhook-endpoints");
-    return delay({ endpoints: M.webhooks, event_types: M.webhook_event_types }, 120);
+  /** webhook_endpoints + latest webhook_deliveries + signing-secret status per environment */
+  getWebhooks: async function () {
+    const ctx = await memberContext();
+    requireManager(ctx);
+    const endpoints = must(await supabase.from("webhook_endpoints")
+      .select("id, environment, url, description, enabled_events, status, consecutive_failures, disabled_reason, created_at")
+      .eq("merchant_id", ctx.member.merchant.id).order("created_at", { ascending: false })) || [];
+    const ids = endpoints.map((e) => e.id);
+    const deliveries = ids.length
+      ? must(await supabase.from("webhook_deliveries")
+        .select("id, webhook_endpoint_id, event_type, status, response_status, duration_ms, created_at")
+        .in("webhook_endpoint_id", ids).order("created_at", { ascending: false }).limit(ids.length * 5)) || []
+      : [];
+    const [test, live] = await Promise.all([webhookSecretStatus("test"), webhookSecretStatus("live")]);
+    return {
+      event_types: WEBHOOK_EVENTS,
+      secrets: { test, live },
+      endpoints: endpoints.map((e) => ({
+        ...e,
+        enabled_events: e.enabled_events || [],
+        deliveries: deliveries.filter((d) => d.webhook_endpoint_id === e.id).slice(0, 5).map(deliveryDTO),
+      })),
+    };
   },
 
-  /** POST /webhook-endpoints — webhook_endpoints */
-  createWebhook: function (data) {
-    if (!USE_MOCK) return http("POST", "/webhook-endpoints", data);
-    var url = (data.url || "").trim();
+  /** POST dashboard/webhook-endpoints */
+  createWebhook: async function (data) {
+    const url = (data.url || "").trim();
     if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) return fail("Enter a valid http(s) URL");
     if (!data.enabled_events || !data.enabled_events.length) return fail("Choose at least one event");
-    var dup = M.webhooks.some(function (w) { return w.url === url && w.environment === data.environment; });
-    if (dup) return fail("That URL is already registered for this environment");
-    var ep = {
-      id: "we_" + randomId(10), environment: data.environment, url: url, description: (data.description || "").trim(),
-      enabled_events: data.enabled_events, status: "enabled", consecutive_failures: 0,
-      signing_secret: "whsec_" + randomId(24), created_at: nowIso(), deliveries: []
+    const ctx = await memberContext();
+    requireManager(ctx);
+    const dup = must(await supabase.from("webhook_endpoints").select("id").eq("merchant_id", ctx.member.merchant.id)
+      .eq("environment", data.environment).eq("url", url).limit(1));
+    if (dup && dup.length) return fail("That URL is already registered for this environment");
+    return dashboardFn("/webhook-endpoints", {
+      environment: data.environment, url, description: (data.description || "").trim() || undefined, events: data.enabled_events,
+    });
+  },
+
+  /** POST dashboard/webhook-endpoints/:id: endpoints are disabled/enabled rather than deleted, keeping delivery history. */
+  setWebhookStatus: async function (id, status) {
+    return dashboardFn(`/webhook-endpoints/${id}`, { status });
+  },
+
+  /** POST dashboard/webhook-secret/reveal: the environment's signing secret (audited) */
+  revealWebhookSecret: async function (environment) {
+    const res = await dashboardFn("/webhook-secret/reveal", { environment });
+    return res.secret;
+  },
+
+  /** POST dashboard/webhook-secret: rotates the environment's signing secret (returned once) */
+  rotateWebhookSecret: async function (environment) {
+    const res = await dashboardFn("/webhook-secret", { environment });
+    return res.secret;
+  },
+
+  /** POST dashboard/webhooks/test: sends a signed webhook.test event to this endpoint from the server */
+  sendTestWebhook: async function (endpoint) {
+    const res = await dashboardFn("/webhooks/test", { environment: endpoint.environment, url: endpoint.url });
+    const r = (res.results || [])[0] || {};
+    return {
+      delivery: {
+        id: res.event_id, event_type: "webhook.test", status: r.delivered ? "delivered" : "failed",
+        response_status: r.response_status ?? null, duration_ms: r.duration_ms ?? null, error: r.error || null,
+      },
+      endpoint,
     };
-    M.webhooks.unshift(ep);
-    save();
-    return delay(ep, 250);
-  },
-
-  /** DELETE /webhook-endpoints/{id} */
-  deleteWebhook: function (id) {
-    if (!USE_MOCK) return http("DELETE", "/webhook-endpoints/" + encodeURIComponent(id));
-    M.webhooks = M.webhooks.filter(function (w) { return w.id !== id; });
-    save();
-    return delay(null, 200);
-  },
-
-  /** POST /webhook-endpoints/{id}/rotate-secret — signing_secret_encrypted */
-  rotateWebhookSecret: function (id) {
-    if (!USE_MOCK) return http("POST", "/webhook-endpoints/" + encodeURIComponent(id) + "/rotate-secret");
-    var ep = find(M.webhooks, id);
-    if (!ep) return fail("Endpoint not found");
-    ep.signing_secret = "whsec_" + randomId(24);
-    save();
-    return delay(ep, 250);
-  },
-
-  /**
-   * POST /webhook-endpoints/{id}/test — webhook_deliveries
-   * Locally this really POSTs a test event to the endpoint from the browser (no-cors),
-   * so the delivery succeeds only if the URL is reachable.
-   */
-  sendTestWebhook: function (id) {
-    if (!USE_MOCK) return http("POST", "/webhook-endpoints/" + encodeURIComponent(id) + "/test");
-    var ep = find(M.webhooks, id);
-    if (!ep) return fail("Endpoint not found");
-    var type = ep.enabled_events[0] === "*" ? "payment.succeeded" : ep.enabled_events[0];
-    var event = {
-      id: "evt_test_" + randomId(12), type: type, created: Math.floor(Date.now() / 1000), livemode: ep.environment === "live",
-      data: { object: { id: "pay_test_" + randomId(10), amount: 1000, currency: "BDT", method: "bkash", status: type.split(".")[1] } }
-    };
-    var started = Date.now();
-    var ctrl = "AbortController" in window ? new AbortController() : null;
-    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 10000);
-    function record(ok) {
-      clearTimeout(timer);
-      var d = { id: "wd_" + randomId(10), event_type: type, status: ok ? "delivered" : "failed", response_status: null, duration_ms: Date.now() - started, created_at: nowIso() };
-      ep.deliveries = [d].concat(ep.deliveries || []).slice(0, 5);
-      ep.consecutive_failures = ok ? 0 : (ep.consecutive_failures || 0) + 1;
-      save();
-      return { delivery: JSON.parse(JSON.stringify(d)), endpoint: JSON.parse(JSON.stringify(ep)) };
-    }
-    return fetch(ep.url, { method: "POST", mode: "no-cors", body: JSON.stringify(event), signal: ctrl ? ctrl.signal : undefined })
-      .then(function () { return record(true); }, function () { return record(false); });
   },
 
   /* ---------- support ---------- */
 
-  /** GET /support/tickets — support_tickets + support_ticket_messages */
-  getSupportTickets: function () {
-    return USE_MOCK ? delay(M.support_tickets, 120) : http("GET", "/support/tickets");
+  /** support_tickets + support_ticket_messages */
+  getSupportTickets: async function () {
+    const ctx = await memberContext();
+    const tickets = must(await supabase.from("support_tickets")
+      .select("id, public_id, subject, category, priority, status, related_request_id, created_at, opened_by")
+      .eq("merchant_id", ctx.member.merchant.id).order("created_at", { ascending: false }).limit(50)) || [];
+    const ids = tickets.map((t) => t.id);
+    const msgs = ids.length
+      ? must(await supabase.from("support_ticket_messages")
+        .select("id, ticket_id, author_type, author_name, author_profile_id, is_staff, body, created_at")
+        .in("ticket_id", ids).order("created_at")) || []
+      : [];
+    return tickets.map((t) => ({
+      ...t,
+      status: t.status === "closed" || t.status === "resolved" ? "closed" : "open",
+      messages: msgs.filter((m) => m.ticket_id === t.id).map((m) => ({
+        author: m.author_name || (m.is_staff ? "Purpose Gateway Support" : m.author_profile_id === ctx.profile.id ? ctx.profile.full_name || "You" : "Teammate"),
+        is_staff: !!m.is_staff, body: m.body, created_at: m.created_at,
+      })),
+    }));
   },
 
-  /** POST /support/tickets */
-  createSupportTicket: function (data) {
-    if (!USE_MOCK) return http("POST", "/support/tickets", data);
+  /** support_tickets + first support_ticket_messages row */
+  createSupportTicket: async function (data) {
     if (!(data.subject || "").trim()) return fail("Add a subject");
     if ((data.message || "").trim().length < 10) return fail("Describe the issue in at least 10 characters");
-    var created = nowIso();
-    var t = {
-      id: "st_" + randomId(10), public_id: "PG-" + (10234 + M.support_tickets.length),
-      subject: data.subject.trim(), category: data.category || "integration", priority: data.priority || "normal",
-      related_request_id: (data.related_request_id || "").trim() || null, status: "open", created_at: created,
-      messages: [
-        { author: M.current_user.full_name, is_staff: false, body: data.message.trim(), created_at: created },
-        { author: "Purpose Gateway Support", is_staff: true, body: "Thanks — we've received your request and a developer-support engineer will reply here, usually within 4 business hours.", created_at: created }
-      ]
-    };
-    M.support_tickets.unshift(t);
-    save();
-    return delay(t, 350);
+    const ctx = await memberContext();
+    const t = must(await supabase.from("support_tickets").insert({
+      merchant_id: ctx.member.merchant.id, opened_by: ctx.profile.id,
+      subject: data.subject.trim().slice(0, 200), category: data.category || "integration", priority: data.priority || "normal",
+      related_request_id: (data.related_request_id || "").trim().slice(0, 40) || null, status: "open",
+    }).select("id, public_id").single());
+    const { error } = await supabase.from("support_ticket_messages").insert({
+      ticket_id: t.id, author_type: "merchant_user", author_profile_id: ctx.profile.id,
+      author_name: ctx.profile.full_name || ctx.profile.email, body: data.message.trim(),
+    });
+    if (error) throw new Error(error.message);
+    return t;
   },
 
-  /** POST /support/tickets/{id}/messages */
-  replySupportTicket: function (id, body) {
-    if (!USE_MOCK) return http("POST", "/support/tickets/" + encodeURIComponent(id) + "/messages", { body: body });
-    var t = find(M.support_tickets, id);
-    if (!t) return fail("Ticket not found");
+  /** support_ticket_messages (insert) and re-opens the ticket */
+  replySupportTicket: async function (id, body) {
     if (!(body || "").trim()) return fail("Write a message first");
-    t.messages.push({ author: M.current_user.full_name, is_staff: false, body: body.trim(), created_at: nowIso() });
-    t.status = "open";
-    save();
-    return delay(t, 250);
+    const ctx = await memberContext();
+    const { error } = await supabase.from("support_ticket_messages").insert({
+      ticket_id: id, author_type: "merchant_user", author_profile_id: ctx.profile.id,
+      author_name: ctx.profile.full_name || ctx.profile.email, body: body.trim(),
+    });
+    if (error) throw new Error(error.message);
+    await supabase.from("support_tickets").update({ status: "pending_support" }).eq("id", id);
+    return { id };
   },
 
-  /** POST /support/tickets/{id}/close */
-  closeSupportTicket: function (id) {
-    if (!USE_MOCK) return http("POST", "/support/tickets/" + encodeURIComponent(id) + "/close");
-    var t = find(M.support_tickets, id);
-    if (!t) return fail("Ticket not found");
-    t.status = "closed";
-    save();
-    return delay(t, 200);
-  }
+  /** support_tickets.status = resolved */
+  closeSupportTicket: async function (id) {
+    const now = new Date().toISOString();
+    return must(await supabase.from("support_tickets").update({ status: "resolved", resolved_at: now })
+      .eq("id", id).select("id, public_id").single());
+  },
+
+  /** Live updates for the dashboard (keys, webhook deliveries, notifications). */
+  subscribe: function (onChange) {
+    let channel = null;
+    let stopped = false;
+    memberContext().then((ctx) => {
+      if (stopped) return;
+      const filter = `merchant_id=eq.${ctx.member.merchant.id}`;
+      channel = supabase.channel("developer-portal-" + ctx.member.merchant.id)
+        .on("postgres_changes", { event: "*", schema: "public", table: "webhook_endpoints", filter }, () => onChange("webhooks"))
+        .on("postgres_changes", { event: "*", schema: "public", table: "api_usage_daily", filter }, () => onChange("usage"))
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "notifications" }, () => onChange("notifications"))
+        .subscribe();
+    }).catch(() => { /* not signed in: the gate handles it */ });
+    return () => { stopped = true; if (channel) supabase.removeChannel(channel); };
+  },
 };

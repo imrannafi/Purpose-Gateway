@@ -80,10 +80,10 @@ export default function FinancialManagement() {
     <>
       <header className="provider-page-head financial-page-head">
         <div><p className="merchant-eyebrow">PAYMENT OPERATIONS</p><h1>Financial Management &amp; Settlement Monitoring</h1><p>Monitor payment volume, fees, merchant payables, refunds, settlement progress, and reconciliation discrepancies.</p></div>
-        <div className="financial-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Demo workspace · sample financial data</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={onExport}><Icon name="file" /> Generate financial report</button></div>
+        <div className="financial-page-actions"><span className="merchant-demo-note"><Icon name="alert" /> Live data · fees and payables from transactions</span><button type="button" className="merchant-btn merchant-btn--primary" onClick={onExport}><Icon name="file" /> Generate financial report</button></div>
       </header>
       <section className="financial-summary-panel">
-        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--violet" />Financial overview</h2><p className="card__sub">Aggregate sample totals for the selected period.</p></div>
+        <header className="card__head"><div><h2><Icon name="bars" className="h-ico h-ico--violet" />Financial overview</h2><p className="card__sub">Totals from paid transactions and refunds in the selected period. Provider fees are estimated from each provider’s configured rate.</p></div>
           <label className="financial-period-select">Reporting period<select name="range" form="financialFilters" defaultValue={filters.range} onChange={onRangeChange}>
             <option value="7d">Last 7 days</option>
             <option value="30d">Last 30 days</option>

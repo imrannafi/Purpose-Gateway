@@ -20,6 +20,7 @@ import AlertManagement from './pages/AlertManagement.jsx';
 import AdminProfile from './pages/AdminProfile.jsx';
 import AdminSettings from './pages/AdminSettings.jsx';
 import DataService from './services/dataService.js';
+import { supabase } from './services/supabase.js';
 import { useApp } from './context/AppContext.jsx';
 import { sessionState } from './state/sessionState.js';
 import { PAGE_TITLES } from './lib/labels.js';
@@ -54,17 +55,15 @@ export default function App() {
   const route = useCallback(() => {
     const next = (window.location.hash || '#dashboard').slice(1);
     if (next === 'logout') {
-      const finishLogout = () => {
-        toast(DataService.isDemoMode() ? 'Signed out (demo)' : 'Signed out');
-        window.history.replaceState(null, '', '#dashboard');
-        route();
-      };
-      if (DataService.isDemoMode()) {
-        DataService.recordAdminAuthEvent('logout').then(finishLogout).catch((error) => {
-          console.error(error);
-          toast('Unable to record admin sign-out');
+      window.history.replaceState(null, '', '#dashboard');
+      DataService.recordAdminAuthEvent('logout')
+        .catch((error) => console.error('Unable to record admin sign-out', error))
+        .finally(() => {
+          supabase.auth.signOut().catch((error) => {
+            console.error(error);
+            toast('Unable to sign out; please try again');
+          });
         });
-      } else finishLogout();
       return;
     }
     const previousPage = currentPageRef.current;
@@ -96,12 +95,21 @@ export default function App() {
     };
   }, [route, closeMenus, setDrawer]);
 
-  // Boot: record login (demo), load saved display settings and the admin profile, then route.
+  // Live updates: new payments, refunds, merchants and webhook deliveries refresh the dashboard widgets.
+  useEffect(() => {
+    let timer = null;
+    const unsubscribe = DataService.subscribe(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => refresh('kpis', 'providers', 'charts', 'notifications', 'risk', 'audit'), 800);
+    });
+    return () => { clearTimeout(timer); unsubscribe(); };
+  }, [refresh]);
+
+  // Boot: load saved display settings and the signed-in admin's profile, then route.
   useEffect(() => {
     if (booted) return;
     booted = true;
     (async () => {
-      if (DataService.isDemoMode()) await DataService.recordAdminAuthEvent('login');
       try {
         const saved = await DataService.getAdminSettings();
         setSettings(saved.settings);

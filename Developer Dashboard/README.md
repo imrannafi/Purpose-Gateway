@@ -23,7 +23,10 @@ src/main.jsx                      mounts <App /> and imports the stylesheet
 src/App.jsx                       page layout + providers
 src/styles/styles.css             design tokens, layout, responsive breakpoints
 src/data/mockData.js              seed rows shaped like the DB tables (docs, SDKs, webhooks, tutorial …)
-src/api/client.js                 data-access layer: every UI read/write goes through here (saved to localStorage)
+src/api/client.js                 live data layer: Supabase queries (RLS) + the `dashboard` Edge Function
+src/services/supabase.js          Supabase client (URL + publishable key, overridable via .env)
+src/lib/apiReference.js           reference for the deployed REST API (corrects outdated doc rows)
+src/components/auth/AuthGate.jsx  sign-in; renders the portal only for active merchant members
 src/context/PortalContext.jsx     shared state + actions (keys, sandbox, language, views, drawer, popovers)
 src/context/ToastContext.jsx      toast notifications (useToast)
 src/hooks/                        useAsyncData, useElementSize, useMediaQuery
@@ -41,23 +44,26 @@ legacy/                           the previous plain-HTML version, kept for refe
 
 To add a page to the view modal: create a component in `src/components/views/`, register it in `registry.js`, and add its title to `viewMeta.js`. Any `<HashLink href="#name">` then opens it.
 
-## Features
-- Sidebar becomes an off-canvas drawer at ≤1024px. Layouts adapt at 1280 / 860 / 720 / 600 / 380px.
-- Copy API keys and code samples. Code tabs for cURL, Node.js, Python and PHP, with syntax highlighting and arrow-key navigation.
-- Sandbox Mode toggle switches the code samples between test and live keys.
-- "Try in Sandbox" simulates a request and completes onboarding step 3.
-- Interactive usage chart: hover or touch to inspect a day, and switch between 7, 30 and 90 days. It redraws on resize.
-- Docs and endpoint search with ⌘K / Ctrl+K, keyboard navigation and match highlighting.
-- Notifications dropdown (click to open the related page and mark it read), profile menu and toasts.
-- **API Documentation**: guides and endpoint reference with copyable samples. Search results open the matching article. Deep links work, e.g. `#docs/payments-create`.
-- **API Keys → View All**: reveal, copy or roll keys. Rolling updates the key card and the code samples.
-- **Webhooks**: add endpoints per environment, reveal, copy or rotate signing secrets, delete endpoints, and send a real test event (POSTed from the browser) with a delivery log.
-- **SDK & Libraries**: install commands, source links, and a jump to each language's code sample.
-- **Support**: open tickets, reply, and mark them resolved.
-- **Account / Settings / Sign out**: edit your profile; set the default sandbox mode, code language and usage range; reset the demo data; sign out and back in.
-- **Watch Tutorial**: a step-by-step walkthrough with play/pause and step controls. Set `tutorial.video_url` to play a real video instead.
-- All changes persist in `localStorage` until **Settings → Reset demo data**.
-- Accessible: semantic landmarks, ARIA states, focus styles, Escape handling and `prefers-reduced-motion`.
+## Data
+The portal reads and writes the shared Purpose Gateway Supabase database, the same one used by the
+Merchant, Admin and Checkout dashboards. Sign in with a Merchant Dashboard account.
 
-## Connecting the database (next phase)
-See [database/README.md](database/README.md). In short: apply `schema.sql`, build the endpoints listed in the "UI → data mapping" table, then set `USE_MOCK = false` in `src/api/client.js`.
+| UI | Source |
+| --- | --- |
+| Profile, organization | `profiles`, `merchant_members`, `merchants` (merchant from `user_preferences.active_merchant_id`, else a role that can manage keys) |
+| Preferences | `user_preferences` (sandbox mode, code language, usage range) |
+| API keys | `api_keys` (owner/admin/developer). Generate/roll via `dashboard` → `POST /keys`. Secret keys are shown **once** and kept in memory only |
+| Usage overview | `api_usage_daily` for the current environment (filled by the API request-log trigger) |
+| Live status | `system_services`, `service_uptime_daily` (uptime shows "—" until uptime rows exist) |
+| Getting started | `onboarding_steps`, `user_onboarding_progress` |
+| Notifications | `notifications` + live alerts (failing webhook endpoints, no API keys) |
+| Docs, search, code samples, SDKs, tutorial | `doc_categories`, `doc_articles`, `api_endpoints`, `code_samples`, `sdk_libraries`, `tutorials` |
+| Try in Sandbox | `dashboard` → `POST /payments` (a real test-mode payment; returns its checkout URL) |
+| Webhooks | `webhook_endpoints`, `webhook_deliveries`; create / enable / disable, signing secret reveal / rotate and test events via the `dashboard` Edge Function |
+| Support | `support_tickets`, `support_ticket_messages` |
+
+Older documentation rows that still describe the draft API (`api.purposegateway.com`, `POST /pay`) are corrected at
+read time from `src/lib/apiReference.js`. To fix them in the database too, apply
+`supabase/migrations/20261207000100_developer_docs.sql`.
+
+Optional `.env` (see `.env.example`): `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.
