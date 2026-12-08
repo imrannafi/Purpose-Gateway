@@ -1,4 +1,4 @@
-// POST /api/checkout  { cart: [{ id, quantity }], customer: { name, email, phone } }
+// POST /api/checkout  { cart: [{ id, quantity }], customer: { name, email, phone, address } }
 // Prices the cart on the server, creates a Purpose Gateway payment and returns
 // the hosted checkout_url the browser should redirect to.
 import { randomBytes } from "node:crypto";
@@ -18,8 +18,11 @@ export async function POST(request) {
     name: String(c.name ?? "").trim().slice(0, 120) || undefined,
     email: String(c.email ?? "").trim().slice(0, 254) || undefined,
     phone: String(c.phone ?? "").replace(/[\s-]/g, "").slice(0, 20) || undefined,
+    address: String(c.address ?? "").trim().slice(0, 500) || undefined,
   };
   if (!customer.name) return json({ error: "Please enter your name." }, 422);
+  if (!customer.phone) return json({ error: "Please enter your phone number." }, 422);
+  if (!customer.address) return json({ error: "Please enter your delivery address." }, 422);
 
   const origin = siteOrigin(request);
   const orderId = `NB-${Date.now().toString(36).toUpperCase()}-${randomBytes(2).toString("hex").toUpperCase()}`;

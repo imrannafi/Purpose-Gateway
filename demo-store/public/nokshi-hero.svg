@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" fill="none">
+  <defs>
+    <linearGradient id="backdrop" x1="120" y1="110" x2="1740" y2="1040" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FBF8F1"/>
+      <stop offset=".52" stop-color="#F4EEE4"/>
+      <stop offset="1" stop-color="#E9DCCB"/>
+    </linearGradient>
+    <linearGradient id="leftLight" x1="80" y1="380" x2="1190" y2="390" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FCFAF5" stop-opacity=".98"/>
+      <stop offset=".68" stop-color="#FCFAF5" stop-opacity=".89"/>
+      <stop offset="1" stop-color="#FCFAF5" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="table" x1="880" y1="790" x2="1770" y2="1080" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D8C6AE"/>
+      <stop offset=".5" stop-color="#E4D5C2"/>
+      <stop offset="1" stop-color="#CDB99F"/>
+    </linearGradient>
+    <linearGradient id="leather" x1="1205" y1="460" x2="1498" y2="829" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A65F55"/>
+      <stop offset=".46" stop-color="#88463F"/>
+      <stop offset="1" stop-color="#69352F"/>
+    </linearGradient>
+    <linearGradient id="leatherSide" x1="1458" y1="560" x2="1510" y2="794" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#743B35"/>
+      <stop offset="1" stop-color="#542C29"/>
+    </linearGradient>
+    <linearGradient id="leatherFlap" x1="1232" y1="466" x2="1468" y2="580" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B87568"/>
+      <stop offset="1" stop-color="#97564D"/>
+    </linearGradient>
+    <linearGradient id="creamBottle" x1="1590" y1="424" x2="1700" y2="736" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F9F4E9"/>
+      <stop offset=".55" stop-color="#E6D8C5"/>
+      <stop offset="1" stop-color="#CBB89F"/>
+    </linearGradient>
+    <linearGradient id="roseBottle" x1="1694" y1="507" x2="1779" y2="751" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C9947D"/>
+      <stop offset=".52" stop-color="#AE7463"/>
+      <stop offset="1" stop-color="#845448"/>
+    </linearGradient>
+    <linearGradient id="headband" x1="933" y1="448" x2="1200" y2="730" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9B7766"/>
+      <stop offset="1" stop-color="#654A42"/>
+    </linearGradient>
+    <linearGradient id="earcup" x1="920" y1="616" x2="1034" y2="754" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B1907E"/>
+      <stop offset="1" stop-color="#7B5D50"/>
+    </linearGradient>
+    <linearGradient id="ceramic" x1="1788" y1="392" x2="1890" y2="735" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#EFE7D9"/>
+      <stop offset="1" stop-color="#BDAA91"/>
+    </linearGradient>
+    <linearGradient id="fabric" x1="1018" y1="798" x2="1442" y2="991" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E6D7C2"/>
+      <stop offset="1" stop-color="#C6AE91"/>
+    </linearGradient>
+    <filter id="softShadow" x="730" y="350" width="1120" height="690" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="25"/>
+    </filter>
+    <filter id="objectShadow" x="780" y="325" width="1150" height="735" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter id="smallShadow" x="810" y="540" width="1040" height="450" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <radialGradient id="daylight" cx="0" cy="0" r="1" gradientTransform="matrix(-760 595 -456 -582 1770 72)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFDF8" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#FFFDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#backdrop)" d="M0 0h1920v1080H0z"/>
+  <path fill="url(#daylight)" d="M0 0h1920v1080H0z"/>
+  <path fill="#E8DDCE" fill-opacity=".4" d="M1415 0h505v614h-505z"/>
+  <path stroke="#D3C5B3" stroke-opacity=".46" stroke-width="16" d="M1548 0v617m-133-468h505"/>
+  <path fill="#F8F4EB" fill-opacity=".76" d="m1415 0 133 0v149h-133zM1564 0h340v137h-340z"/>
+  <path fill="#D9C9B6" fill-opacity=".27" d="m1415 149 133-149v618h-133z"/>
+  <path fill="url(#table)" d="M0 786c416-43 751 31 1077-4 317-34 528-61 843-5v303H0V786Z"/>
+  <path stroke="#BDAA92" stroke-opacity=".3" stroke-width="3" d="M0 841c362-28 672 24 1048-2 335-23 558-59 872-22"/>
+  <path fill="#FCFAF5" d="M0 0h1160v1080H0z" fill-opacity=".05"/>
+  <path fill="url(#leftLight)" d="M0 0h1280v1080H0z"/>
+
+  <ellipse cx="1350" cy="849" fill="#584338" fill-opacity=".24" filter="url(#softShadow)" rx="474" ry="80"/>
+  <ellipse cx="1020" cy="852" fill="#59463A" fill-opacity=".21" filter="url(#smallShadow)" rx="190" ry="44"/>
+  <ellipse cx="1701" cy="801" fill="#59463A" fill-opacity=".19" filter="url(#smallShadow)" rx="190" ry="37"/>
+
+  <g opacity=".9">
+    <path stroke="#75806B" stroke-linecap="round" stroke-width="12" d="M1854 638c-23-142-72-219-157-300m150 299c-4-143 24-229 88-320m-97 317c-68-114-128-174-222-218m222 222c61-100 117-155 198-193"/>
+    <path fill="#89917A" d="M1694 340c-58-43-103-36-122-8 39 48 78 58 122 8Zm-57 71c-69-27-111-10-122 22 49 37 91 35 122-22Zm151-92c30-67 13-110-18-124-37 47-37 89 18 124Zm60 120c60-44 70-89 46-114-52 29-70 66-46 114Zm-267-18c-72-19-112 3-119 37 53 31 95 24 119-37Zm321-35c20-70-2-111-37-119-30 54-23 95 37 119Z"/>
+    <path fill="#737D67" d="M1849 492c-14-73 12-111 48-115 27 55 18 96-48 115Zm-71-62c-34-67-19-111 14-127 40 45 42 87-14 127Z"/>
+  </g>
+  <path fill="url(#ceramic)" d="M1778 562c2-42 23-63 49-64 25 1 46 22 48 64l18 179c4 41-15 64-66 64s-70-23-66-64l17-179Z"/>
+  <ellipse cx="1827" cy="563" fill="#A9967C" fill-opacity=".55" rx="50" ry="14"/>
+  <path fill="#7B6D59" fill-opacity=".55" d="M1804 575c15 8 31 8 46 0v18c-14 9-31 9-46 0v-18Z"/>
+
+  <path fill="#5E443B" fill-opacity=".28" filter="url(#objectShadow)" d="M1184 518c0-42 34-76 76-76h149c42 0 76 34 76 76v243c0 51-41 92-92 92h-117c-51 0-92-41-92-92V518Z"/>
+  <path fill="url(#leatherSide)" d="M1433 540c34 7 56 33 56 68v184c0 34-23 60-57 67l-23-48V568l24-28Z"/>
+  <path fill="url(#leather)" d="M1175 551c0-55 44-99 99-99h132c55 0 99 44 99 99v222c0 41-33 74-74 74h-182c-41 0-74-33-74-74V551Z"/>
+  <path fill="url(#leatherFlap)" d="M1202 561c0-48 39-87 87-87h102c50 0 91 40 91 90v39h-280v-42Z"/>
+  <path stroke="#D9A598" stroke-opacity=".74" stroke-width="4" d="M1209 754V602m263 152V603m-241-111c16-16 37-25 60-25h95c24 0 46 10 62 27"/>
+  <path stroke="#70413B" stroke-width="18" d="M1262 494c0-102 37-153 96-153 57 0 94 51 94 153"/>
+  <path stroke="#C58D80" stroke-opacity=".75" stroke-width="7" d="M1274 494c2-82 29-125 84-125 53 0 80 43 82 125"/>
+  <rect x="1342" y="575" width="41" height="49" rx="7" fill="#C5A26F"/>
+  <path fill="#92704C" d="M1351 586h22v28h-22z"/>
+  <path stroke="#E4B78D" stroke-linecap="round" stroke-width="3" d="M1357 590v18m10-18v18"/>
+  <path stroke="#D39A89" stroke-opacity=".5" stroke-width="2" d="M1191 777h278"/>
+
+  <path stroke="url(#headband)" stroke-linecap="round" stroke-width="34" d="M934 647c-3-137 45-218 139-218 94 0 142 81 139 218"/>
+  <path stroke="#C5A995" stroke-linecap="round" stroke-opacity=".72" stroke-width="7" d="M949 627c2-106 42-170 124-170s122 64 124 170"/>
+  <rect x="896" y="624" width="80" height="139" rx="38" fill="url(#earcup)" transform="rotate(-8 896 624)"/>
+  <rect x="1147" y="606" width="82" height="139" rx="39" fill="url(#earcup)" transform="rotate(8 1147 606)"/>
+  <rect x="910" y="642" width="43" height="102" rx="21" fill="#59423B" fill-opacity=".47" transform="rotate(-8 910 642)"/>
+  <rect x="1171" y="625" width="44" height="102" rx="22" fill="#59423B" fill-opacity=".47" transform="rotate(8 1171 625)"/>
+  <path stroke="#D4BBA8" stroke-linecap="round" stroke-opacity=".6" stroke-width="3" d="m918 666 7 65m264-65-7 65"/>
+
+  <path fill="url(#creamBottle)" d="M1573 479c0-28 23-51 51-51h43c28 0 51 23 51 51v247c0 23-19 42-42 42h-61c-23 0-42-19-42-42V479Z"/>
+  <rect x="1604" y="408" width="82" height="35" rx="10" fill="#BDAA91"/>
+  <rect x="1615" y="384" width="60" height="33" rx="8" fill="#897761"/>
+  <path stroke="#FFFDF8" stroke-opacity=".7" stroke-width="5" d="M1589 489v214"/>
+  <path fill="#A58C72" fill-opacity=".6" d="M1600 556h91v3h-91z"/>
+  <path fill="url(#roseBottle)" d="M1702 550c0-24 19-43 43-43h29c24 0 43 19 43 43v169c0 22-18 40-40 40h-35c-22 0-40-18-40-40V550Z"/>
+  <rect x="1723" y="489" width="72" height="43" rx="10" fill="#705449"/>
+  <rect x="1732" y="473" width="54" height="24" rx="7" fill="#B39478"/>
+  <path stroke="#E6C7AF" stroke-opacity=".66" stroke-width="4" d="M1715 559v145"/>
+  <path fill="#E4D8C7" fill-opacity=".45" d="M1598 629h97v2h-97zm120 19h85v2h-85z"/>
+
+  <path fill="#4B3E38" fill-opacity=".22" filter="url(#smallShadow)" d="m1024 831 99-95 178 131-103 91-174-127Z"/>
+  <path fill="url(#fabric)" d="m1023 800 99-85 174 124-104 91-169-130Z"/>
+  <path fill="#EDE3D5" d="m1023 800 99-85 26 19-101 87-24-21Z"/>
+  <path stroke="#AE967B" stroke-opacity=".58" stroke-width="3" d="m1049 819 103-86m-79 108 103-87m-78 108 103-87"/>
+  <path fill="#896953" fill-opacity=".9" d="m1452 844 123-27 21 54-126 31-18-58Z"/>
+  <path stroke="#E0C7A8" stroke-width="6" d="m1467 847 89-19"/>
+  <path fill="#D6BFA1" fill-opacity=".72" d="m1501 826 35-8 6 19-35 8-6-19Z"/>
+
+  <path fill="url(#leftLight)" d="M0 0h1280v1080H0z"/>
+</svg>

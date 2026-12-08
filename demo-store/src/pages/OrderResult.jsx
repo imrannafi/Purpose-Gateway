@@ -7,7 +7,7 @@ import { api, PROVIDER_NAMES, STATUS_LABEL, taka } from "../lib.js";
 const POLL_MS = 2000;
 const POLL_MAX = 15;
 
-export default function OrderResult({ kind, cartApi, navigate }) {
+export default function OrderResult({ kind, cartApi, navigate, t }) {
   const params = new URLSearchParams(window.location.search);
   const paymentId = params.get("payment_id");
   const orderId = params.get("order_id");
@@ -41,18 +41,18 @@ export default function OrderResult({ kind, cartApi, navigate }) {
   }, [paid, cartApi]);
 
   let icon = "⏳";
-  let title = "Checking your payment…";
-  let text = "We're confirming the payment with Purpose Gateway.";
-  if (error) { icon = "⚠️"; title = "We couldn't load this order"; text = error; }
-  else if (!paymentId) { icon = "⚠️"; title = "No order found"; text = "This page opens after a payment."; }
-  else if (paid) { icon = "✅"; title = "Thank you! Your order is confirmed"; text = "Payment confirmed by Purpose Gateway. We'll start packing your order."; }
+  let title = t("Checking your payment…");
+  let text = t("We're confirming the payment with Purpose Gateway.");
+  if (error) { icon = "⚠️"; title = t("We couldn't load this order"); text = t(error); }
+  else if (!paymentId) { icon = "⚠️"; title = t("No order found"); text = t("This page opens after a payment."); }
+  else if (paid) { icon = "✅"; title = t("Thank you! Your order is confirmed"); text = t("Payment confirmed by Purpose Gateway. We'll start packing your order."); }
   else if (order && ["cancelled", "expired", "failed"].includes(order.status)) {
-    icon = "↩️"; title = order.status === "expired" ? "Payment link expired" : "Payment cancelled";
-    text = "No money was taken. Your cart is saved, so you can try again.";
+    icon = "↩️"; title = t(order.status === "expired" ? "Payment link expired" : "Payment cancelled");
+    text = t("No money was taken. Your cart is saved, so you can try again.");
   } else if (order) {
-    title = "Waiting for payment confirmation";
-    text = polls.current >= POLL_MAX ? "This is taking longer than usual. Refresh in a moment." : text;
-  } else if (kind === "cancel") { icon = "↩️"; title = "Payment cancelled"; text = "No money was taken. Your cart is saved."; }
+    title = t("Waiting for payment confirmation");
+    text = polls.current >= POLL_MAX ? t("This is taking longer than usual. Refresh in a moment.") : text;
+  } else if (kind === "cancel") { icon = "↩️"; title = t("Payment cancelled"); text = t("No money was taken. Your cart is saved."); }
 
   return (
     <div className="result">
@@ -61,17 +61,17 @@ export default function OrderResult({ kind, cartApi, navigate }) {
       <p className="muted">{text}</p>
       {order && (
         <dl className="receipt">
-          <div><dt>Order</dt><dd>{order.order_id ?? orderId}</dd></div>
-          <div><dt>Payment ID</dt><dd className="mono">{order.payment_id}</dd></div>
-          <div><dt>Status</dt><dd><span className={`pill pill--${order.status}`}>{STATUS_LABEL[order.status] ?? order.status}</span></dd></div>
-          <div><dt>Amount</dt><dd>{taka(order.amount)}</dd></div>
-          {order.provider && <div><dt>Paid with</dt><dd>{PROVIDER_NAMES[order.provider] ?? order.provider}</dd></div>}
-          {order.provider_reference && <div><dt>Transaction ID</dt><dd className="mono">{order.provider_reference}</dd></div>}
-          {Number(order.refunded_amount) > 0 && <div><dt>Refunded</dt><dd>{taka(order.refunded_amount)}</dd></div>}
+          <div><dt>{t("Order")}</dt><dd>{order.order_id ?? orderId}</dd></div>
+          <div><dt>{t("Payment ID")}</dt><dd className="mono">{order.payment_id}</dd></div>
+          <div><dt>{t("Status")}</dt><dd><span className={`pill pill--${order.status}`}>{t(STATUS_LABEL[order.status] ?? order.status)}</span></dd></div>
+          <div><dt>{t("Amount")}</dt><dd>{taka(order.amount)}</dd></div>
+          {order.provider && <div><dt>{t("Paid with")}</dt><dd>{PROVIDER_NAMES[order.provider] ?? order.provider}</dd></div>}
+          {order.provider_reference && <div><dt>{t("Transaction ID")}</dt><dd className="mono">{order.provider_reference}</dd></div>}
+          {Number(order.refunded_amount) > 0 && <div><dt>{t("Refunded")}</dt><dd>{taka(order.refunded_amount)}</dd></div>}
         </dl>
       )}
       <button type="button" className="btn btn--pay result__btn" onClick={() => navigate("/")}>
-        {paid ? "Continue shopping" : "Back to the shop"}
+        {t(paid ? "Continue shopping" : "Back to the shop")}
       </button>
     </div>
   );
